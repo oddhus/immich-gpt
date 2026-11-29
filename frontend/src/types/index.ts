@@ -211,3 +211,95 @@ export type JobStatus =
   | "failed"
   | "cancelled"
   | "paused";
+
+// --- Trips & events ---
+export type TripKind = "trip" | "day_trip" | "event";
+export type TripStatus = "suggested" | "approved" | "rejected" | "applying" | "applied" | "failed";
+
+export interface TripPlace {
+  city: string | null;
+  country: string | null;
+  count: number;
+}
+
+export interface TripPerson {
+  id: string;
+  name: string;
+  count: number;
+}
+
+export interface TripBirthday {
+  person_id: string;
+  name: string;
+  age: number;
+  date: string;
+}
+
+export interface Trip {
+  id: string;
+  kind: TripKind;
+  status: TripStatus;
+  start_at: string | null;
+  end_at: string | null;
+  asset_count: number;
+  /** Photos found after the album was created, not in it yet. */
+  pending_asset_count: number;
+  sample_asset_ids: string[];
+  places: TripPlace[];
+  people: TripPerson[];
+  birthdays: TripBirthday[];
+  max_distance_km: number | null;
+  suggested_name: string | null;
+  ai_name: string | null;
+  ai_description: string | null;
+  ai_is_trip: "yes" | "no" | null;
+  name: string | null;
+  display_name: string;
+  immich_album_id: string | null;
+  error_message: string | null;
+}
+
+export interface HomeLocation {
+  name: string;
+  latitude: number;
+  longitude: number;
+  radius_km?: number | null;
+}
+
+export interface TripSettings {
+  home_locations: HomeLocation[];
+  auto_home: boolean;
+  away_distance_km: number;
+  max_gap_days: number;
+  min_assets: number;
+  min_nights: number;
+  include_day_trips: boolean;
+  day_trip_min_assets: number;
+  detect_home_events: boolean;
+  event_gap_hours: number;
+  event_min_assets: number;
+  birthday_window_days: number;
+  name_language: string;
+}
+
+export interface TripDetectResult {
+  scanned_assets: number;
+  suggested: number;
+  kept_suggestions: number;
+  skipped_already_decided: number;
+  albums_with_new_photos: number;
+  new_photos_for_albums: number;
+  trips: number;
+  day_trips: number;
+  events: number;
+}
+
+// --- People ---
+export interface Person {
+  id: string;
+  name: string;
+  birth_date: string | null;
+  age: number | null;
+  is_hidden: boolean;
+  is_favorite: boolean;
+}

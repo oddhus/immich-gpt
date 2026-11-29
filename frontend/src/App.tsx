@@ -8,6 +8,8 @@ import { AuthProvider } from "./contexts/AuthContext";
 const Dashboard = React.lazy(() => import("./pages/Dashboard"));
 const Routing = React.lazy(() => import("./pages/Routing"));
 const RoutingPlans = React.lazy(() => import("./pages/RoutingPlans"));
+const Trips = React.lazy(() => import("./pages/Trips"));
+const People = React.lazy(() => import("./pages/People"));
 const Jobs = React.lazy(() => import("./pages/Jobs"));
 const Settings = React.lazy(() => import("./pages/Settings"));
 const Assets = React.lazy(() => import("./pages/Assets"));
@@ -52,6 +54,8 @@ export default function App() {
           <Route path="assets" element={<Suspense fallback={<PageFallback />}><Guarded><Assets /></Guarded></Suspense>} />
           <Route path="routing" element={<Suspense fallback={<PageFallback />}><Guarded><Routing /></Guarded></Suspense>} />
           <Route path="routing/plans" element={<Suspense fallback={<PageFallback />}><Guarded><RoutingPlans /></Guarded></Suspense>} />
+          <Route path="trips" element={<Suspense fallback={<PageFallback />}><Guarded><Trips /></Guarded></Suspense>} />
+          <Route path="people" element={<Suspense fallback={<PageFallback />}><Guarded><People /></Guarded></Suspense>} />
           <Route path="jobs" element={<Suspense fallback={<PageFallback />}><Guarded><Jobs /></Guarded></Suspense>} />
           <Route path="logs" element={<Suspense fallback={<PageFallback />}><Guarded><Logs /></Guarded></Suspense>} />
           <Route path="settings" element={<Suspense fallback={<PageFallback />}><Guarded><Settings /></Guarded></Suspense>} />

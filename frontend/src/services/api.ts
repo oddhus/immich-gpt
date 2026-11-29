@@ -12,6 +12,10 @@ import type {
   RoutingPlan,
   RoutingPlanItem,
   RoutingPlanSummary,
+  Trip,
+  TripSettings,
+  TripDetectResult,
+  Person,
 } from "../types";
 
 const api = axios.create({
@@ -290,3 +294,36 @@ export const applyRoutingPlan = (planId: string) =>
 // --- Thumbnail URL helper ---
 export const getThumbnailUrl = (assetId: string, size = "thumbnail") =>
   `/api/thumbnails/${assetId}?size=${size}`;
+
+// --- Trips & events ---
+export const listTrips = (params?: { status?: string; kind?: string }): Promise<Trip[]> =>
+  api.get("/trips", { params }).then((r) => r.data);
+
+export const detectTrips = (): Promise<TripDetectResult> =>
+  api.post("/trips/detect").then((r) => r.data);
+
+export const getTripSettings = (): Promise<TripSettings> =>
+  api.get("/trips/settings").then((r) => r.data);
+
+export const saveTripSettings = (data: TripSettings): Promise<TripSettings> =>
+  api.put("/trips/settings", data).then((r) => r.data);
+
+export const updateTrip = (
+  id: string,
+  data: { name?: string | null; status?: "suggested" | "approved" | "rejected" }
+): Promise<Trip> => api.patch(`/trips/${id}`, data).then((r) => r.data);
+
+export const suggestTripName = (id: string): Promise<Trip> =>
+  api.post(`/trips/${id}/suggest-name`).then((r) => r.data);
+
+export const applyTrip = (id: string): Promise<Trip> =>
+  api.post(`/trips/${id}/apply`).then((r) => r.data);
+
+// --- People ---
+export const listPeople = (): Promise<Person[]> =>
+  api.get("/people").then((r) => r.data);
+
+export const setPersonBirthDate = (id: string, birth_date: string | null): Promise<Person> =>
+  api.put(`/people/${id}/birth-date`, { birth_date }).then((r) => r.data);
+
+export const getPersonThumbnailUrl = (id: string) => `/api/people/${id}/thumbnail`;

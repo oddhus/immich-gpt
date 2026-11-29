@@ -1,0 +1,426 @@
+"""API tests for /api/trips and /api/people."""
+import uuid
+from datetime import datetime, timedelta, timezone
+from unittest.mock import MagicMock, patch
+
+from app.models.asset import Asset
+from app.models.trip import Trip
+from app.services.immich_client import ImmichError
+from tests.conftest import TEST_USER_ID, TEST_ADMIN_ID
+
+OSLO = (59.91, 10.75)
+ROME = (41.90, 12.50)
+
+
+def _asset(db, when, where=None, city=None, country=None, user_id=TEST_USER_ID, people=None, **kw):
+    a = Asset(
+        id=str(uuid.uuid4()),
+        user_id=user_id,
+        immich_id=f"im-{uuid.uuid4()}",
+        original_filename=kw.pop("filename", "IMG.jpg"),
+        local_date_time=when,
+        asset_type="IMAGE",
+        latitude=where[0] if where else None,
+        longitude=where[1] if where else None,
+        city=city,
+        country=country,
+        people_json=people,
+        **kw,
+    )
+    db.add(a)
+    return a
+
+
+def _seed_library(db, user_id=TEST_USER_ID):
+    for d in range(90):
+        for h in (9, 13, 17):
+            _asset(db, datetime(2025, 1, 1, h) + timedelta(days=d), OSLO, "Oslo", "Norway", user_id=user_id)
+    trip = []
+    for d in range(4):
+        for i in range(8):
+            trip.append(_asset(
+                db, datetime(2025, 6, 10 + d, 10) + timedelta(minutes=30 * i),
+                ROME, "Rome", "Italy", user_id=user_id,
+            ))
+    db.commit()
+    return trip
+
+
+def _no_immich():
+    m = MagicMock()
+    m.list_people.side_effect = ImmichError("not configured")
+    return m
+
+
+def test_detect_creates_trip(client, db):
+    trip_assets = _seed_library(db)
+    with patch("app.routers.trips._get_user_immich_client", return_value=_no_immich()):
+        r = client.post("/api/trips/detect")
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["trips"] == 1
+    assert body["suggested"] == 1
+
+    trips = client.get("/api/trips").json()
+    assert len(trips) == 1
+    t = trips[0]
+    assert t["kind"] == "trip"
+    assert t["status"] == "suggested"
+    assert t["asset_count"] == len(trip_assets)
+    assert t["display_name"] == "Rome · June 2025"
+    assert 0 < len(t["sample_asset_ids"]) <= 8
+
+    detail = client.get(f"/api/trips/{t['id']}").json()
+    assert set(detail["asset_ids"]) == {a.id for a in trip_assets}
+
+
+def test_detect_is_scoped_to_current_user(client, db):
+    _seed_library(db, user_id=TEST_ADMIN_ID)
+    with patch("app.routers.trips._get_user_immich_client", return_value=_no_immich()):
+        r = client.post("/api/trips/detect")
+    assert r.json()["suggested"] == 0
+    assert client.get("/api/trips").json() == []
+
+
+def test_redetect_keeps_rejected_and_does_not_resuggest(client, db):
+    _seed_library(db)
+    with patch("app.routers.trips._get_user_immich_client", return_value=_no_immich()):
+        client.post("/api/trips/detect")
+        tid = client.get("/api/trips").json()[0]["id"]
+        assert client.patch(f"/api/trips/{tid}", json={"status": "rejected"}).status_code == 200
+        r = client.post("/api/trips/detect").json()
+    assert r["suggested"] == 0
+    assert r["skipped_already_decided"] == 1
+    trips = client.get("/api/trips").json()
+    assert [t["status"] for t in trips] == ["rejected"]
+
+
+def test_rename_trip(client, db):
+    _seed_library(db)
+    with patch("app.routers.trips._get_user_immich_client", return_value=_no_immich()):
+        client.post("/api/trips/detect")
+    tid = client.get("/api/trips").json()[0]["id"]
+    r = client.patch(f"/api/trips/{tid}", json={"name": "Roma with the kids"})
+    assert r.json()["display_name"] == "Roma with the kids"
+    r = client.patch(f"/api/trips/{tid}", json={"name": ""})
+    assert r.json()["display_name"] == "Rome · June 2025"
+
+
+def test_apply_creates_album(client, db):
+    trip_assets = _seed_library(db)
+    with patch("app.routers.trips._get_user_immich_client", return_value=_no_immich()):
+        client.post("/api/trips/detect")
+    tid = client.get("/api/trips").json()[0]["id"]
+
+    immich = MagicMock()
+    immich.create_album.return_value = {"id": "album-123"}
+    with patch("app.routers.trips._get_user_immich_client", return_value=immich):
+        r = client.post(f"/api/trips/{tid}/apply")
+    assert r.status_code == 200, r.text
+    assert r.json()["status"] == "applied"
+    assert r.json()["immich_album_id"] == "album-123"
+    name, ids, _desc = immich.create_album.call_args.args
+    assert name == "Rome · June 2025"
+    assert set(ids) == {a.immich_id for a in trip_assets}
+
+
+def test_apply_failure_is_recorded(client, db):
+    _seed_library(db)
+    with patch("app.routers.trips._get_user_immich_client", return_value=_no_immich()):
+        client.post("/api/trips/detect")
+    tid = client.get("/api/trips").json()[0]["id"]
+    immich = MagicMock()
+    immich.create_album.side_effect = ImmichError("boom", 500)
+    with patch("app.routers.trips._get_user_immich_client", return_value=immich):
+        r = client.post(f"/api/trips/{tid}/apply")
+    assert r.json()["status"] == "failed"
+    assert "boom" in r.json()["error_message"]
+
+
+def test_rejected_trip_cannot_be_applied(client, db):
+    _seed_library(db)
+    with patch("app.routers.trips._get_user_immich_client", return_value=_no_immich()):
+        client.post("/api/trips/detect")
+    tid = client.get("/api/trips").json()[0]["id"]
+    client.patch(f"/api/trips/{tid}", json={"status": "rejected"})
+    with patch("app.routers.trips._get_user_immich_client", return_value=MagicMock()):
+        assert client.post(f"/api/trips/{tid}/apply").status_code == 400
+
+
+def test_ai_name_suggestion(client, db):
+    _seed_library(db)
+    with patch("app.routers.trips._get_user_immich_client", return_value=_no_immich()):
+        client.post("/api/trips/detect")
+    tid = client.get("/api/trips").json()[0]["id"]
+
+    provider = MagicMock()
+    provider.classify_routing.return_value = {
+        "name": "Roman holiday", "description": "Four days in Rome.", "is_real_trip": True,
+    }
+    images = MagicMock()
+    images.prepare_for_provider.return_value = {"data_url": "data:image/jpeg;base64,AAAA"}
+    with patch("app.routers.trips._get_user_provider", return_value=provider), \
+         patch("app.routers.trips._get_user_immich_client", return_value=MagicMock()), \
+         patch("app.routers.trips._get_image_service", return_value=images):
+        r = client.post(f"/api/trips/{tid}/suggest-name")
+    assert r.status_code == 200, r.text
+    out = r.json()
+    assert out["ai_name"] == "Roman holiday"
+    assert out["display_name"] == "Roman holiday"
+    assert out["ai_is_trip"] == "yes"
+
+    messages = provider.classify_routing.call_args.args[0]
+    user_parts = messages[1]["content"]
+    assert "Rome" in user_parts[0]["text"]
+    assert sum(1 for p in user_parts if p["type"] == "image_url") == images.prepare_for_provider.call_count
+
+
+def test_ai_name_without_provider_is_400(client, db):
+    _seed_library(db)
+    with patch("app.routers.trips._get_user_immich_client", return_value=_no_immich()):
+        client.post("/api/trips/detect")
+    tid = client.get("/api/trips").json()[0]["id"]
+    with patch("app.routers.trips._get_user_provider", side_effect=ValueError("No AI provider configured.")):
+        r = client.post(f"/api/trips/{tid}/suggest-name")
+    assert r.status_code == 400
+
+
+def test_settings_roundtrip(client):
+    s = client.get("/api/trips/settings").json()
+    assert s["away_distance_km"] == 50.0
+    s["away_distance_km"] = 80
+    s["home_locations"] = [{"name": "Cabin", "latitude": 61.1, "longitude": 10.47, "radius_km": 15}]
+    r = client.put("/api/trips/settings", json=s)
+    assert r.status_code == 200
+    again = client.get("/api/trips/settings").json()
+    assert again["away_distance_km"] == 80
+    assert again["home_locations"][0]["name"] == "Cabin"
+
+
+def test_settings_validation(client):
+    s = client.get("/api/trips/settings").json()
+    s["home_locations"] = [{"name": "Bad", "latitude": 200, "longitude": 0}]
+    assert client.put("/api/trips/settings", json=s).status_code == 422
+
+
+def test_trip_of_other_user_is_404(client, db):
+    t = Trip(id="other", user_id=TEST_ADMIN_ID, kind="trip", status="suggested", asset_count=0)
+    db.add(t)
+    db.commit()
+    assert client.get("/api/trips/other").status_code == 404
+    assert client.patch("/api/trips/other", json={"name": "x"}).status_code == 404
+
+
+def test_birthdays_from_immich_feed_event_names(client, db):
+    emma_ref = {"id": "p-emma", "name": "Emma", "birth_date": None}
+    for d in range(60):
+        _asset(db, datetime(2025, 1, 1, 9) + timedelta(days=d), OSLO, "Oslo", "Norway")
+    for i in range(30):
+        _asset(db, datetime(2025, 3, 15, 14) + timedelta(minutes=3 * i), OSLO, "Oslo", "Norway", people=[emma_ref])
+    db.commit()
+    immich = MagicMock()
+    immich.list_people.return_value = [{"id": "p-emma", "name": "Emma", "birthDate": "2019-03-15"}]
+    with patch("app.routers.trips._get_user_immich_client", return_value=immich):
+        client.post("/api/trips/detect")
+    events = client.get("/api/trips", params={"kind": "event"}).json()
+    assert len(events) == 1
+    assert events[0]["display_name"] == "Emma's 6th birthday"
+    assert events[0]["birthdays"][0]["age"] == 6
+
+
+# ---------------------------------------------------------------------------
+# People
+# ---------------------------------------------------------------------------
+
+def test_list_people_named_only_sorted(client):
+    immich = MagicMock()
+    immich.list_people.return_value = [
+        {"id": "1", "name": "Ola", "birthDate": None},
+        {"id": "2", "name": "", "birthDate": None},
+        {"id": "3", "name": "Anna", "birthDate": "2010-05-01", "isFavorite": False},
+        {"id": "4", "name": "Zoe", "birthDate": None, "isFavorite": True},
+    ]
+    with patch("app.routers.people._get_user_immich_client", return_value=immich):
+        r = client.get("/api/people")
+    assert r.status_code == 200
+    names = [p["name"] for p in r.json()]
+    assert names == ["Zoe", "Anna", "Ola"]
+    anna = r.json()[1]
+    assert anna["birth_date"] == "2010-05-01"
+    assert isinstance(anna["age"], int)
+
+
+def test_set_birth_date_updates_immich_and_local_assets(client, db):
+    a = _asset(db, datetime(2025, 1, 1), people=[{"id": "p1", "name": "Ola", "birth_date": None}])
+    other = _asset(db, datetime(2025, 1, 1), people=[{"id": "p2", "name": "Kari", "birth_date": None}])
+    db.commit()
+    immich = MagicMock()
+    immich.update_person_birth_date.return_value = {"id": "p1", "name": "Ola", "birthDate": "2015-02-03"}
+    with patch("app.routers.people._get_user_immich_client", return_value=immich):
+        r = client.put("/api/people/p1/birth-date", json={"birth_date": "2015-02-03"})
+    assert r.status_code == 200, r.text
+    assert r.json()["birth_date"] == "2015-02-03"
+    immich.update_person_birth_date.assert_called_once_with("p1", "2015-02-03")
+    db.refresh(a)
+    db.refresh(other)
+    assert a.people_json[0]["birth_date"] == "2015-02-03"
+    assert other.people_json[0]["birth_date"] is None
+
+
+def test_clear_birth_date(client):
+    immich = MagicMock()
+    immich.update_person_birth_date.return_value = {"id": "p1", "name": "Ola", "birthDate": None}
+    with patch("app.routers.people._get_user_immich_client", return_value=immich):
+        r = client.put("/api/people/p1/birth-date", json={"birth_date": None})
+    assert r.status_code == 200
+    immich.update_person_birth_date.assert_called_once_with("p1", None)
+
+
+def test_future_birth_date_rejected(client):
+    with patch("app.routers.people._get_user_immich_client", return_value=MagicMock()):
+        r = client.put("/api/people/p1/birth-date", json={"birth_date": "2999-01-01"})
+    assert r.status_code == 400
+
+
+def test_people_immich_error_is_502(client):
+    immich = MagicMock()
+    immich.list_people.side_effect = ImmichError("down")
+    with patch("app.routers.people._get_user_immich_client", return_value=immich):
+        assert client.get("/api/people").status_code == 502
+
+
+# ---------------------------------------------------------------------------
+# Review fixes: retry-safe album creation, kept names, late photos
+# ---------------------------------------------------------------------------
+
+def _detect(client, immich=None):
+    with patch("app.routers.trips._get_user_immich_client", return_value=immich or _no_immich()):
+        return client.post("/api/trips/detect").json()
+
+
+def _big_trip(db, n=620):
+    assets = [
+        _asset(db, datetime(2025, 6, 10, 10) + timedelta(minutes=i), ROME, "Rome", "Italy")
+        for i in range(n)
+    ]
+    t = Trip(
+        id=str(uuid.uuid4()), user_id=TEST_USER_ID, kind="trip", status="suggested",
+        start_at=assets[0].local_date_time, end_at=assets[-1].local_date_time,
+        asset_count=n, asset_ids_json=[a.id for a in assets], suggested_name="Rome · June 2025",
+    )
+    db.add(t)
+    db.commit()
+    return t, assets
+
+
+def test_album_id_is_saved_before_batches_and_retry_reuses_it(db):
+    import pytest
+    from app.services.trip_service import TripService
+
+    trip, assets = _big_trip(db)
+    immich = MagicMock()
+    immich.create_album.return_value = {"id": "album-1"}
+    # The process dies while adding the second batch.
+    immich.add_asset_to_album.side_effect = KeyboardInterrupt
+    with pytest.raises(KeyboardInterrupt):
+        TripService(db, TEST_USER_ID, immich).apply(trip)
+
+    db.rollback()
+    db.refresh(trip)
+    assert trip.immich_album_id == "album-1"
+    assert trip.status == "applying"
+
+    # A fresh claim is refused...
+    from app.services.trip_service import TripBusyError
+    with pytest.raises(TripBusyError):
+        TripService(db, TEST_USER_ID, MagicMock()).apply(trip)
+
+    # ...but a stale one may be retried, and it reuses the saved album.
+    trip.updated_at = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(hours=1)
+    db.commit()
+    retry = MagicMock()
+    TripService(db, TEST_USER_ID, retry).apply(trip)
+    retry.create_album.assert_not_called()
+    added = [i for call in retry.add_asset_to_album.call_args_list for i in call.args[1]]
+    assert call_album_ids(retry) == {"album-1"}
+    assert set(added) == {a.immich_id for a in assets}
+    assert trip.status == "applied"
+
+
+def call_album_ids(mock):
+    return {c.args[0] for c in mock.add_asset_to_album.call_args_list}
+
+
+def test_apply_while_busy_is_409(client, db):
+    trip, _ = _big_trip(db, n=5)
+    trip.status = "applying"
+    db.commit()
+    with patch("app.routers.trips._get_user_immich_client", return_value=MagicMock()):
+        r = client.post(f"/api/trips/{trip.id}/apply")
+    assert r.status_code == 409
+
+
+def test_redetect_keeps_names_and_ai_names(client, db):
+    _seed_library(db)
+    _detect(client)
+    tid = client.get("/api/trips").json()[0]["id"]
+    client.patch(f"/api/trips/{tid}", json={"name": "Roma with the kids"})
+    t = db.query(Trip).filter(Trip.id == tid).first()
+    t.ai_name, t.ai_description = "Roman holiday", "Four days in Rome."
+    db.commit()
+
+    r = _detect(client)
+    assert r["suggested"] == 0
+    assert r["kept_suggestions"] == 1
+    trips = client.get("/api/trips").json()
+    assert [x["id"] for x in trips] == [tid]
+    assert trips[0]["display_name"] == "Roma with the kids"
+    assert trips[0]["ai_name"] == "Roman holiday"
+
+
+def test_redetect_drops_suggestions_that_disappeared(client, db):
+    trip_assets = _seed_library(db)
+    _detect(client)
+    for a in trip_assets:
+        a.is_trashed = True
+    db.commit()
+    _detect(client)
+    assert client.get("/api/trips").json() == []
+
+
+def test_late_photos_are_offered_to_existing_album(client, db):
+    _seed_library(db)
+    _detect(client)
+    tid = client.get("/api/trips").json()[0]["id"]
+    immich = MagicMock()
+    immich.create_album.return_value = {"id": "album-9"}
+    with patch("app.routers.trips._get_user_immich_client", return_value=immich):
+        client.post(f"/api/trips/{tid}/apply")
+
+    # Another camera is synced later: 12 photos without GPS during the trip.
+    late = [_asset(db, datetime(2025, 6, 11, 11) + timedelta(minutes=i)) for i in range(12)]
+    db.commit()
+    r = _detect(client)
+    assert r["albums_with_new_photos"] == 1
+    assert r["new_photos_for_albums"] == 12
+    t = client.get(f"/api/trips/{tid}").json()
+    assert t["status"] == "applied"
+    assert t["pending_asset_count"] == 12
+    assert set(t["pending_asset_ids"]) == {a.id for a in late}
+
+    top_up = MagicMock()
+    with patch("app.routers.trips._get_user_immich_client", return_value=top_up):
+        r = client.post(f"/api/trips/{tid}/apply")
+    assert r.status_code == 200, r.text
+    top_up.create_album.assert_not_called()
+    added = top_up.add_asset_to_album.call_args.args
+    assert added[0] == "album-9"
+    assert set(added[1]) == {a.immich_id for a in late}
+    out = r.json()
+    assert out["pending_asset_count"] == 0
+    assert out["asset_count"] == 32 + 12
+
+    # Nothing new any more -> applying again is refused, detection offers nothing.
+    with patch("app.routers.trips._get_user_immich_client", return_value=MagicMock()):
+        assert client.post(f"/api/trips/{tid}/apply").status_code == 400
+    assert _detect(client)["albums_with_new_photos"] == 0

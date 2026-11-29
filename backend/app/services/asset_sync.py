@@ -22,6 +22,31 @@ def _parse_dt(val: Any) -> Optional[datetime]:
         return None
 
 
+def _parse_float(val: Any) -> Optional[float]:
+    if val is None or val == "":
+        return None
+    try:
+        return float(val)
+    except (TypeError, ValueError):
+        return None
+
+
+def _parse_people(people: Any) -> List[Dict[str, Any]]:
+    """Keep only the person fields trip detection needs (id, name, birth date)."""
+    out: List[Dict[str, Any]] = []
+    if not isinstance(people, list):
+        return out
+    for p in people:
+        if not isinstance(p, dict) or not p.get("id"):
+            continue
+        out.append({
+            "id": p.get("id"),
+            "name": p.get("name") or "",
+            "birth_date": p.get("birthDate"),
+        })
+    return out
+
+
 class AssetSyncService:
     def __init__(
         self,
@@ -192,6 +217,9 @@ class AssetSyncService:
             "is_external_library": self.immich.is_external_library_asset(raw),
             "city": exif.get("city"),
             "country": exif.get("country"),
+            "latitude": _parse_float(exif.get("latitude")),
+            "longitude": _parse_float(exif.get("longitude")),
+            "people_json": _parse_people(people),
             "camera_make": exif.get("make"),
             "camera_model": exif.get("model"),
             "description": raw.get("exifInfo", {}).get("description") if raw.get("exifInfo") else None,

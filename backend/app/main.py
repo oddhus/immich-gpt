@@ -16,6 +16,7 @@ from .limiter import limiter
 from .routers import (
     settings, assets, jobs,
     thumbnails, albums, audit_logs, routing,
+    trips, people,
 )
 from .routers.auth import router as auth_router
 from .routers.admin import router as admin_router
@@ -149,6 +150,8 @@ app.include_router(thumbnails.router)
 app.include_router(albums.router)
 app.include_router(audit_logs.router)
 app.include_router(routing.router)
+app.include_router(trips.router)
+app.include_router(people.router)
 
 
 @app.get("/api/health")

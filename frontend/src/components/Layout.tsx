@@ -5,7 +5,7 @@ import { useJobCompletion } from "../hooks/useJobCompletion";
 import BrandLogo from "./BrandLogo";
 import {
   LayoutDashboard, Settings, Activity, Images, ClipboardList,
-  Users, LogOut, Heart, Network, GitBranch,
+  Users, LogOut, Heart, Network, GitBranch, Plane, Cake,
 } from "lucide-react";
 import styles from "./Layout.module.css";
 
@@ -14,6 +14,8 @@ const navItems = [
   { path: "/assets", label: "Assets", icon: Images },
   { path: "/routing", label: "Routing", icon: Network },
   { path: "/routing/plans", label: "Routing plans", icon: GitBranch },
+  { path: "/trips", label: "Trips & events", icon: Plane },
+  { path: "/people", label: "People", icon: Cake },
   { path: "/jobs", label: "Jobs", icon: Activity },
   { path: "/logs", label: "Logs", icon: ClipboardList },
   { path: "/settings", label: "Settings", icon: Settings },

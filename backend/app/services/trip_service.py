@@ -1,0 +1,444 @@
+"""
+Trip persistence, AI naming and Immich write-back.
+
+Detection itself lives in ``trip_detection`` (pure functions); this module
+loads synced assets, stores the detected groups in the ``trips`` table,
+asks the AI provider for a nicer name, and creates the Immich album when
+the user applies a trip.
+"""
+from __future__ import annotations
+
+import json
+import logging
+import uuid
+from datetime import datetime, timedelta, timezone
+from typing import Any, Dict, List, Optional
+
+from sqlalchemy import or_
+from sqlalchemy.orm import Session
+
+from ..models.app_setting import AppSetting
+from ..models.asset import Asset
+from ..models.audit_log import AuditLog
+from ..models.trip import Trip
+from .trip_detection import (
+    DetectAsset,
+    TripCandidate,
+    detect_trips,
+    merge_settings,
+)
+
+logger = logging.getLogger(__name__)
+
+TRIP_SETTINGS_KEY = "trip_settings"
+
+# An "applying" claim older than this is assumed abandoned and can be retried.
+APPLY_STALE_AFTER = timedelta(minutes=10)
+
+
+class TripBusyError(Exception):
+    """Another request is already creating this trip's album."""
+
+
+# ---------------------------------------------------------------------------
+# Settings
+# ---------------------------------------------------------------------------
+
+def get_trip_settings(db: Session, user_id: str) -> dict:
+    row = db.query(AppSetting).filter(
+        AppSetting.user_id == user_id, AppSetting.key == TRIP_SETTINGS_KEY
+    ).first()
+    stored: Optional[dict] = None
+    if row and row.value:
+        try:
+            stored = json.loads(row.value)
+        except (TypeError, ValueError):
+            stored = None
+    return merge_settings(stored)
+
+
+def save_trip_settings(db: Session, user_id: str, values: dict) -> dict:
+    merged = merge_settings({**get_trip_settings(db, user_id), **values})
+    row = db.query(AppSetting).filter(
+        AppSetting.user_id == user_id, AppSetting.key == TRIP_SETTINGS_KEY
+    ).first()
+    payload = json.dumps(merged)
+    if row:
+        row.value = payload
+    else:
+        db.add(AppSetting(id=str(uuid.uuid4()), user_id=user_id, key=TRIP_SETTINGS_KEY, value=payload))
+    db.commit()
+    return merged
+
+
+# ---------------------------------------------------------------------------
+# Asset loading
+# ---------------------------------------------------------------------------
+
+def _is_screenshot(asset: Asset) -> bool:
+    name = (asset.original_filename or "").lower()
+    return "screenshot" in name or name.startswith("screen shot") or "skjermbilde" in name
+
+
+def _coords(asset: Asset):
+    if asset.latitude is not None and asset.longitude is not None:
+        return asset.latitude, asset.longitude
+    # Rows synced before the latitude/longitude columns existed.
+    exif = (asset.raw_metadata_json or {}).get("exifInfo") or {}
+    lat, lon = exif.get("latitude"), exif.get("longitude")
+    try:
+        return (float(lat), float(lon)) if lat is not None and lon is not None else (None, None)
+    except (TypeError, ValueError):
+        return None, None
+
+
+def to_detect_asset(asset: Asset, birthdays: Optional[Dict[str, str]] = None) -> Optional[DetectAsset]:
+    taken = asset.local_date_time or asset.file_created_at
+    if taken is None:
+        return None
+    if taken.tzinfo is not None:
+        taken = taken.replace(tzinfo=None)
+    lat, lon = _coords(asset)
+    people = []
+    for p in asset.people_json or []:
+        p = dict(p)
+        if birthdays and p.get("id") in birthdays:
+            # Prefer the live Immich birth date (it may have been set after sync).
+            p["birth_date"] = birthdays[p["id"]]
+        people.append(p)
+    return DetectAsset(
+        id=asset.id,
+        taken_at=taken,
+        latitude=lat,
+        longitude=lon,
+        city=asset.city,
+        country=asset.country,
+        is_video=(asset.asset_type or "").upper() == "VIDEO",
+        is_screenshot=_is_screenshot(asset),
+        people=people,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Service
+# ---------------------------------------------------------------------------
+
+class TripService:
+    def __init__(self, db: Session, user_id: str, immich_client=None):
+        self.db = db
+        self.user_id = user_id
+        self.immich = immich_client
+
+    # -- detection ---------------------------------------------------------
+
+    def _live_birthdays(self) -> Dict[str, str]:
+        """Birth dates from Immich, keyed by person id. Empty if unavailable."""
+        if self.immich is None:
+            return {}
+        try:
+            return {
+                p["id"]: p["birthDate"]
+                for p in self.immich.list_people(with_hidden=True)
+                if p.get("id") and p.get("birthDate")
+            }
+        except Exception:
+            logger.warning("Could not load people from Immich; using synced birth dates", exc_info=True)
+            return {}
+
+    def detect(self) -> Dict[str, Any]:
+        settings = get_trip_settings(self.db, self.user_id)
+        birthdays = self._live_birthdays()
+        rows = (
+            self.db.query(Asset)
+            .filter(Asset.user_id == self.user_id, Asset.is_trashed == False)  # noqa: E712
+            .all()
+        )
+        assets = [d for d in (to_detect_asset(a, birthdays) for a in rows) if d]
+        candidates = detect_trips(assets, settings)
+
+        existing = self.db.query(Trip).filter(Trip.user_id == self.user_id).all()
+        existing_sets = {t.id: set(t.asset_ids_json or []) for t in existing}
+        matched: set = set()
+
+        created = kept = skipped = albums_with_new = new_photos = 0
+        for cand in candidates:
+            trip = self._best_match(cand, existing, existing_sets, matched)
+            if trip is None:
+                self.db.add(self._to_row(cand))
+                created += 1
+                continue
+            matched.add(trip.id)
+            if trip.status == "rejected":
+                skipped += 1
+            elif trip.immich_album_id:
+                # Already an album: offer photos that are not in it yet.
+                extra = [aid for aid in cand.asset_ids if aid not in existing_sets[trip.id]]
+                trip.pending_asset_ids_json = extra or None
+                if extra:
+                    albums_with_new += 1
+                    new_photos += len(extra)
+                else:
+                    skipped += 1
+            elif trip.status == "applying":
+                skipped += 1
+            else:
+                # suggested / approved / failed without an album: refresh the
+                # grouping but keep the user's name and any AI name.
+                self._refresh(trip, cand)
+                kept += 1
+
+        # Suggestions that no longer match any group are dropped.
+        for t in existing:
+            if t.status == "suggested" and t.id not in matched:
+                self.db.delete(t)
+        self.db.commit()
+        return {
+            "scanned_assets": len(assets),
+            "suggested": created,
+            "kept_suggestions": kept,
+            "skipped_already_decided": skipped,
+            "albums_with_new_photos": albums_with_new,
+            "new_photos_for_albums": new_photos,
+            "trips": sum(1 for c in candidates if c.kind == "trip"),
+            "day_trips": sum(1 for c in candidates if c.kind == "day_trip"),
+            "events": sum(1 for c in candidates if c.kind == "event"),
+        }
+
+    @staticmethod
+    def _best_match(
+        cand: TripCandidate,
+        existing: List[Trip],
+        existing_sets: Dict[str, set],
+        matched: set,
+    ) -> Optional[Trip]:
+        """The existing trip sharing most photos with *cand* (≥ half of the smaller group)."""
+        ids = set(cand.asset_ids)
+        best, best_overlap = None, 0
+        for t in existing:
+            if t.id in matched:
+                continue
+            s = existing_sets[t.id]
+            overlap = len(ids & s)
+            if s and overlap >= 0.5 * min(len(ids), len(s)) and overlap > best_overlap:
+                best, best_overlap = t, overlap
+        return best
+
+    @staticmethod
+    def _refresh(trip: Trip, cand: TripCandidate) -> None:
+        trip.kind = cand.kind
+        trip.start_at = cand.start_at
+        trip.end_at = cand.end_at
+        trip.asset_count = len(cand.asset_ids)
+        trip.asset_ids_json = cand.asset_ids
+        trip.sample_asset_ids_json = cand.sample_asset_ids
+        trip.places_json = cand.places
+        trip.people_json = cand.people
+        trip.birthdays_json = cand.birthdays
+        trip.max_distance_km = cand.max_distance_km
+        trip.suggested_name = cand.suggested_name
+
+    def _to_row(self, cand: TripCandidate) -> Trip:
+        return Trip(
+            id=str(uuid.uuid4()),
+            user_id=self.user_id,
+            kind=cand.kind,
+            status="suggested",
+            start_at=cand.start_at,
+            end_at=cand.end_at,
+            asset_count=len(cand.asset_ids),
+            asset_ids_json=cand.asset_ids,
+            sample_asset_ids_json=cand.sample_asset_ids,
+            places_json=cand.places,
+            people_json=cand.people,
+            birthdays_json=cand.birthdays,
+            max_distance_km=cand.max_distance_km,
+            suggested_name=cand.suggested_name,
+        )
+
+    # -- AI naming ---------------------------------------------------------
+
+    def suggest_name_with_ai(self, trip: Trip, provider, image_service=None, max_images: int = 6) -> Trip:
+        settings = get_trip_settings(self.db, self.user_id)
+        assets_by_id = {
+            a.id: a for a in self.db.query(Asset).filter(
+                Asset.user_id == self.user_id,
+                Asset.id.in_((trip.sample_asset_ids_json or [])[:max_images]),
+            )
+        }
+        images: List[str] = []
+        if image_service is not None:
+            for aid in (trip.sample_asset_ids_json or [])[:max_images]:
+                asset = assets_by_id.get(aid)
+                if not asset:
+                    continue
+                try:
+                    images.append(image_service.prepare_for_provider(asset.immich_id)["data_url"])
+                except Exception:
+                    logger.info("Skipping sample %s for trip naming", aid, exc_info=True)
+
+        messages = build_naming_messages(trip, images, str(settings.get("name_language") or "English"))
+        raw = provider.classify_routing(messages, None)
+        name = str(raw.get("name") or "").strip()[:80]
+        if not name:
+            raise ValueError("AI returned no name")
+        trip.ai_name = name
+        trip.ai_description = (str(raw.get("description") or "").strip() or None)
+        is_trip = raw.get("is_real_trip")
+        trip.ai_is_trip = None if is_trip is None else ("yes" if is_trip else "no")
+        self.db.commit()
+        return trip
+
+    # -- write-back --------------------------------------------------------
+
+    def _claim_for_apply(self, trip: Trip) -> None:
+        """Atomically mark the trip "applying" so two requests can't both create an album.
+
+        A claim older than ``APPLY_STALE_AFTER`` is treated as abandoned
+        (e.g. the server restarted mid-way) and may be taken over.
+        """
+        now = datetime.now(timezone.utc).replace(tzinfo=None)
+        claimed = self.db.query(Trip).filter(
+            Trip.id == trip.id,
+            Trip.user_id == self.user_id,
+            or_(
+                Trip.status != "applying",
+                Trip.updated_at.is_(None),
+                Trip.updated_at < now - APPLY_STALE_AFTER,
+            ),
+        ).update({"status": "applying", "updated_at": now}, synchronize_session=False)
+        self.db.commit()
+        if not claimed:
+            raise TripBusyError("This album is already being created")
+        self.db.refresh(trip)
+
+    def apply(self, trip: Trip) -> Trip:
+        """Create the trip's Immich album, or add new photos to the existing one.
+
+        Safe to retry: the album ID is saved the moment Immich returns it, so a
+        retry after an interruption adds to that album instead of creating a
+        second one.  Re-adding photos already in the album is harmless.
+        """
+        if self.immich is None:
+            raise ValueError("Immich is not configured")
+        adding_new_only = trip.status == "applied" and bool(trip.immich_album_id)
+        if adding_new_only and not trip.pending_asset_ids_json:
+            raise ValueError("This album has no new photos to add")
+        wanted = (
+            list(trip.pending_asset_ids_json or [])
+            if adding_new_only
+            else list(trip.asset_ids_json or []) + list(trip.pending_asset_ids_json or [])
+        )
+        immich_ids = [
+            a.immich_id for a in self.db.query(Asset).filter(
+                Asset.user_id == self.user_id,
+                Asset.id.in_(wanted),
+                Asset.is_trashed == False,  # noqa: E712
+            )
+        ]
+        if not immich_ids:
+            raise ValueError("None of this trip's photos are in the library any more")
+
+        self._claim_for_apply(trip)
+        album_name = display_name(trip)
+        try:
+            remaining = immich_ids
+            if not trip.immich_album_id:
+                first, remaining = immich_ids[:500], immich_ids[500:]
+                album = self.immich.create_album(album_name, first, trip.ai_description)
+                album_id = album.get("id")
+                if not album_id:
+                    raise ValueError("Immich did not return an album id")
+                trip.immich_album_id = album_id
+                self.db.commit()  # persist before anything else can fail
+            for chunk in _chunks(remaining, 500):
+                self.immich.add_asset_to_album(trip.immich_album_id, chunk)
+
+            all_ids = list(dict.fromkeys(list(trip.asset_ids_json or []) + list(trip.pending_asset_ids_json or [])))
+            trip.asset_ids_json = all_ids
+            trip.asset_count = len(all_ids)
+            trip.pending_asset_ids_json = None
+            trip.status = "applied"
+            trip.error_message = None
+            self._audit(trip, "success", {
+                "album_name": album_name,
+                "asset_count": len(immich_ids),
+                "added_to_existing": adding_new_only,
+            })
+        except Exception as e:
+            # Keep "applied" if the album exists and only the top-up failed.
+            trip.status = "applied" if adding_new_only else "failed"
+            trip.error_message = str(e)[:500]
+            self._audit(trip, "failed", {"album_name": album_name}, error=trip.error_message)
+        self.db.commit()
+        return trip
+
+    def _audit(self, trip: Trip, status: str, details: dict, error: Optional[str] = None) -> None:
+        self.db.add(AuditLog(
+            id=str(uuid.uuid4()),
+            user_id=self.user_id,
+            asset_id=None,
+            action="trip_album_writeback",
+            status=status,
+            details_json={"trip_id": trip.id, **details},
+            error_message=error,
+            source="trips",
+            level="info" if status == "success" else "error",
+        ))
+
+
+def _chunks(items: List[str], size: int):
+    for i in range(0, len(items), size):
+        yield items[i:i + size]
+
+
+def display_name(trip: Trip) -> str:
+    return trip.name or trip.ai_name or trip.suggested_name or "Trip"
+
+
+def build_naming_messages(trip: Trip, images: List[str], language: str) -> List[Dict[str, Any]]:
+    def fmt(dt: Optional[datetime]) -> str:
+        return dt.strftime("%Y-%m-%d (%A)") if dt else "unknown"
+
+    places = ", ".join(
+        "/".join(x for x in (p.get("city"), p.get("country")) if x) + f" ({p.get('count')})"
+        for p in (trip.places_json or [])
+    ) or "unknown"
+    people = ", ".join(p["name"] for p in (trip.people_json or [])) or "nobody recognised"
+    birthdays = "; ".join(
+        f"{b['name']} turns {b['age']} on {b['date']}" for b in (trip.birthdays_json or [])
+    ) or "none"
+    kind = {
+        "trip": "a trip away from home (overnight)",
+        "day_trip": "a day trip away from home",
+        "event": "an event at or near home (a burst of photos within a few hours)",
+    }.get(trip.kind, trip.kind)
+
+    system = (
+        "You name albums in a private family photo library. "
+        "Given details about a group of photos and a few sample images, "
+        "propose a short, warm, specific album name the family would recognise. "
+        "Use place names and occasions when they are clear; never invent facts. "
+        f"Write the name and description in {language}. "
+        'Return ONLY JSON: {"name": string (max 60 characters), '
+        '"description": string (1-2 sentences), '
+        '"is_real_trip": boolean (false if it looks like commuting, work or routine), '
+        '"confidence": number 0-1}.'
+    )
+    text = (
+        f"Group type: {kind}\n"
+        f"From: {fmt(trip.start_at)}\nTo: {fmt(trip.end_at)}\n"
+        f"Photos: {trip.asset_count}\n"
+        f"Places (photo counts): {places}\n"
+        f"Max distance from home: {trip.max_distance_km or 'n/a'} km\n"
+        f"People recognised: {people}\n"
+        f"Birthdays during this period: {birthdays}\n"
+        f"Current working name: {trip.suggested_name}\n"
+        f"{len(images)} sample image(s) attached. Return JSON only."
+    )
+    content: List[Dict[str, Any]] = [{"type": "text", "text": text}]
+    for url in images:
+        content.append({"type": "image_url", "image_url": {"url": url, "detail": "low"}})
+    return [
+        {"role": "system", "content": system},
+        {"role": "user", "content": content},
+    ]

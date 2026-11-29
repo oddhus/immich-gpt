@@ -1,4 +1,4 @@
-from sqlalchemy import Column, String, DateTime, JSON, Boolean, Text, UniqueConstraint
+from sqlalchemy import Column, String, DateTime, JSON, Boolean, Text, Float, UniqueConstraint
 from sqlalchemy.sql import func
 from ..database import Base
 
@@ -22,6 +22,10 @@ class Asset(Base):
     is_external_library = Column(Boolean, default=False)
     city = Column(String, nullable=True)
     country = Column(String, nullable=True)
+    latitude = Column(Float, nullable=True)
+    longitude = Column(Float, nullable=True)
+    # [{"id": "<immich person id>", "name": "Emma", "birth_date": "2018-06-14" | null}]
+    people_json = Column(JSON, nullable=True)
     camera_make = Column(String, nullable=True)
     camera_model = Column(String, nullable=True)
     description = Column(Text, nullable=True)

@@ -1,0 +1,481 @@
+"""
+Trip and event detection.
+
+Pure functions only (no DB, no network) so the grouping rules are easy to
+test.  The input is a list of ``DetectAsset`` records built from synced
+assets; the output is a list of ``TripCandidate`` groups.
+
+How it works
+------------
+1. Find "home": the user's configured home places, or (auto) the ~11 km
+   grid cell where photos were taken on the most distinct days.
+2. Sort GPS-tagged photos by local capture time and mark each one as
+   home / away (further than ``away_distance_km`` from every home).
+3. Smooth out single stray GPS points that disagree with both neighbours.
+4. Consecutive away photos form a trip.  A trip ends at the next home
+   photo, or when the gap between two away photos exceeds ``max_gap_days``.
+5. Photos without GPS (cameras, WhatsApp saves) taken inside a trip's time
+   span join that trip.  Screenshots are ignored.
+6. Trips with too few photos are dropped; a trip that never spans a night
+   is a "day_trip" and is kept only when ``include_day_trips`` is on.
+7. Optionally, photos at home are split into bursts by time gaps; a burst
+   with enough photos becomes an "event" (birthday, Christmas, ...).
+"""
+from __future__ import annotations
+
+import math
+from collections import Counter, defaultdict
+from dataclasses import dataclass, field
+from datetime import date, datetime, timedelta
+from typing import Dict, Iterable, List, Optional, Sequence, Tuple
+
+
+# ---------------------------------------------------------------------------
+# Settings
+# ---------------------------------------------------------------------------
+
+DEFAULT_TRIP_SETTINGS: Dict[str, object] = {
+    # [{"name": "Home", "latitude": 59.91, "longitude": 10.75, "radius_km": 30}]
+    "home_locations": [],
+    "auto_home": True,
+    "away_distance_km": 50.0,
+    "max_gap_days": 2.0,
+    "min_assets": 15,
+    "min_nights": 1,
+    "include_day_trips": False,
+    "day_trip_min_assets": 25,
+    "detect_home_events": True,
+    "event_gap_hours": 3.0,
+    "event_min_assets": 25,
+    "birthday_window_days": 3,
+    "name_language": "English",
+}
+
+
+def merge_settings(stored: Optional[dict]) -> dict:
+    out = dict(DEFAULT_TRIP_SETTINGS)
+    for k, v in (stored or {}).items():
+        if k in DEFAULT_TRIP_SETTINGS and v is not None:
+            out[k] = v
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Data types
+# ---------------------------------------------------------------------------
+
+@dataclass
+class DetectAsset:
+    id: str
+    taken_at: datetime                      # local capture time (naive)
+    latitude: Optional[float] = None
+    longitude: Optional[float] = None
+    city: Optional[str] = None
+    country: Optional[str] = None
+    is_video: bool = False
+    is_screenshot: bool = False
+    people: List[dict] = field(default_factory=list)  # [{"id","name","birth_date"}]
+
+    @property
+    def has_gps(self) -> bool:
+        return (
+            self.latitude is not None and self.longitude is not None
+            # Many cameras write 0,0 when they have no fix.
+            and not (abs(self.latitude) < 1e-6 and abs(self.longitude) < 1e-6)
+        )
+
+
+@dataclass
+class HomePlace:
+    name: str
+    latitude: float
+    longitude: float
+    radius_km: float
+
+
+@dataclass
+class TripCandidate:
+    kind: str                       # "trip" | "day_trip" | "event"
+    start_at: datetime
+    end_at: datetime
+    asset_ids: List[str]
+    sample_asset_ids: List[str]
+    places: List[dict]
+    people: List[dict]
+    birthdays: List[dict]
+    max_distance_km: Optional[float]
+    suggested_name: str
+
+    @property
+    def nights(self) -> int:
+        return (self.end_at.date() - self.start_at.date()).days
+
+
+# ---------------------------------------------------------------------------
+# Geometry helpers
+# ---------------------------------------------------------------------------
+
+def haversine_km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+    r = 6371.0088
+    p1, p2 = math.radians(lat1), math.radians(lat2)
+    dphi = math.radians(lat2 - lat1)
+    dl = math.radians(lon2 - lon1)
+    a = math.sin(dphi / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2
+    return 2 * r * math.asin(min(1.0, math.sqrt(a)))
+
+
+def detect_home(assets: Sequence[DetectAsset], radius_km: float) -> Optional[HomePlace]:
+    """Guess home as the ~0.1° grid cell with photos on the most distinct days.
+
+    Counting days instead of photos stops one big holiday from out-voting
+    everyday life at home.
+    """
+    days_per_cell: Dict[Tuple[float, float], set] = defaultdict(set)
+    points_per_cell: Dict[Tuple[float, float], List[Tuple[float, float]]] = defaultdict(list)
+    for a in assets:
+        if not a.has_gps:
+            continue
+        cell = (round(a.latitude, 1), round(a.longitude, 1))
+        days_per_cell[cell].add(a.taken_at.date())
+        points_per_cell[cell].append((a.latitude, a.longitude))
+    if not days_per_cell:
+        return None
+    best = max(days_per_cell, key=lambda c: (len(days_per_cell[c]), len(points_per_cell[c])))
+    pts = points_per_cell[best]
+    lat = sum(p[0] for p in pts) / len(pts)
+    lon = sum(p[1] for p in pts) / len(pts)
+    return HomePlace(name="Home (auto-detected)", latitude=lat, longitude=lon, radius_km=radius_km)
+
+
+def resolve_homes(assets: Sequence[DetectAsset], settings: dict) -> List[HomePlace]:
+    away_km = float(settings["away_distance_km"])
+    homes: List[HomePlace] = []
+    for h in settings.get("home_locations") or []:
+        try:
+            homes.append(HomePlace(
+                name=str(h.get("name") or "Home"),
+                latitude=float(h["latitude"]),
+                longitude=float(h["longitude"]),
+                radius_km=float(h.get("radius_km") or away_km),
+            ))
+        except (KeyError, TypeError, ValueError):
+            continue
+    if not homes and settings.get("auto_home", True):
+        auto = detect_home(assets, away_km)
+        if auto:
+            homes.append(auto)
+    return homes
+
+
+def distance_from_home_km(a: DetectAsset, homes: Sequence[HomePlace]) -> Optional[float]:
+    if not a.has_gps or not homes:
+        return None
+    return min(haversine_km(a.latitude, a.longitude, h.latitude, h.longitude) for h in homes)
+
+
+def is_away(a: DetectAsset, homes: Sequence[HomePlace]) -> bool:
+    return all(
+        haversine_km(a.latitude, a.longitude, h.latitude, h.longitude) > h.radius_km
+        for h in homes
+    )
+
+
+# ---------------------------------------------------------------------------
+# Detection
+# ---------------------------------------------------------------------------
+
+def _smooth_flags(points: List[DetectAsset], flags: List[bool], max_gap: timedelta) -> List[bool]:
+    """Flip a lone point whose flag disagrees with both close neighbours."""
+    out = list(flags)
+    for i in range(1, len(points) - 1):
+        if (
+            flags[i] != flags[i - 1]
+            and flags[i - 1] == flags[i + 1]
+            and points[i].taken_at - points[i - 1].taken_at <= max_gap
+            and points[i + 1].taken_at - points[i].taken_at <= max_gap
+        ):
+            out[i] = flags[i - 1]
+    return out
+
+
+def _away_segments(
+    gps_points: List[DetectAsset],
+    homes: Sequence[HomePlace],
+    max_gap: timedelta,
+) -> List[List[DetectAsset]]:
+    flags = [is_away(p, homes) for p in gps_points]
+    flags = _smooth_flags(gps_points, flags, timedelta(hours=12))
+
+    segments: List[List[DetectAsset]] = []
+    current: List[DetectAsset] = []
+    for p, away in zip(gps_points, flags):
+        if away:
+            if current and p.taken_at - current[-1].taken_at > max_gap:
+                segments.append(current)
+                current = []
+            current.append(p)
+        elif current:
+            segments.append(current)
+            current = []
+    if current:
+        segments.append(current)
+    return segments
+
+
+def detect_trips(
+    assets: Iterable[DetectAsset],
+    settings: Optional[dict] = None,
+) -> List[TripCandidate]:
+    """Group assets into trips (and optionally home events)."""
+    cfg = merge_settings(settings)
+    usable = sorted(
+        (a for a in assets if a.taken_at is not None and not a.is_screenshot),
+        key=lambda a: (a.taken_at, a.id),
+    )
+    if not usable:
+        return []
+
+    homes = resolve_homes(usable, cfg)
+    if not homes:
+        # No GPS anywhere — trips cannot be told apart from home life.
+        return _detect_events(usable, set(), cfg) if cfg["detect_home_events"] else []
+
+    gps_points = [a for a in usable if a.has_gps]
+    no_gps = [a for a in usable if not a.has_gps]
+    max_gap = timedelta(days=float(cfg["max_gap_days"]))
+
+    candidates: List[TripCandidate] = []
+    claimed: set = set()
+    for seg in _away_segments(gps_points, homes, max_gap):
+        start, end = seg[0].taken_at, seg[-1].taken_at
+        members = list(seg) + [a for a in no_gps if start <= a.taken_at <= end]
+        members.sort(key=lambda a: (a.taken_at, a.id))
+
+        nights = (end.date() - start.date()).days
+        if nights >= int(cfg["min_nights"]):
+            kind = "trip"
+            if len(members) < int(cfg["min_assets"]):
+                continue
+        else:
+            if not cfg["include_day_trips"]:
+                continue
+            kind = "day_trip"
+            if len(members) < int(cfg["day_trip_min_assets"]):
+                continue
+
+        distances = [d for d in (distance_from_home_km(a, homes) for a in seg) if d is not None]
+        cand = _build_candidate(
+            kind, members, cfg,
+            max_distance_km=round(max(distances), 1) if distances else None,
+        )
+        candidates.append(cand)
+        claimed.update(a.id for a in members)
+
+    if cfg["detect_home_events"]:
+        candidates.extend(_detect_events(usable, claimed, cfg))
+
+    candidates.sort(key=lambda c: c.start_at)
+    return candidates
+
+
+def _detect_events(usable: List[DetectAsset], claimed: set, cfg: dict) -> List[TripCandidate]:
+    gap = timedelta(hours=float(cfg["event_gap_hours"]))
+    remaining = [a for a in usable if a.id not in claimed]
+    events: List[TripCandidate] = []
+    burst: List[DetectAsset] = []
+
+    def flush():
+        if len(burst) >= int(cfg["event_min_assets"]):
+            events.append(_build_candidate("event", list(burst), cfg, max_distance_km=None))
+
+    for a in remaining:
+        if burst and a.taken_at - burst[-1].taken_at > gap:
+            flush()
+            burst = []
+        burst.append(a)
+    if burst:
+        flush()
+    return events
+
+
+# ---------------------------------------------------------------------------
+# Candidate details: places, people, birthdays, samples, names
+# ---------------------------------------------------------------------------
+
+def _build_candidate(kind: str, members: List[DetectAsset], cfg: dict, max_distance_km) -> TripCandidate:
+    start, end = members[0].taken_at, members[-1].taken_at
+    places = summarize_places(members)
+    people = summarize_people(members)
+    birthdays = find_birthdays(members, start, end, int(cfg["birthday_window_days"]))
+    return TripCandidate(
+        kind=kind,
+        start_at=start,
+        end_at=end,
+        asset_ids=[a.id for a in members],
+        sample_asset_ids=pick_samples(members),
+        places=places,
+        people=people,
+        birthdays=birthdays,
+        max_distance_km=max_distance_km,
+        suggested_name=suggest_name(kind, start, end, places, birthdays),
+    )
+
+
+def summarize_places(members: Sequence[DetectAsset], limit: int = 6) -> List[dict]:
+    counts: Counter = Counter()
+    for a in members:
+        if a.city or a.country:
+            counts[(a.city or "", a.country or "")] += 1
+    return [
+        {"city": city or None, "country": country or None, "count": n}
+        for (city, country), n in counts.most_common(limit)
+    ]
+
+
+def summarize_people(members: Sequence[DetectAsset], limit: int = 12) -> List[dict]:
+    counts: Counter = Counter()
+    names: Dict[str, str] = {}
+    for a in members:
+        for p in a.people or []:
+            pid = p.get("id")
+            if not pid or not p.get("name"):
+                continue
+            counts[pid] += 1
+            names[pid] = p["name"]
+    return [{"id": pid, "name": names[pid], "count": n} for pid, n in counts.most_common(limit)]
+
+
+def _parse_birth_date(val) -> Optional[date]:
+    if not val:
+        return None
+    if isinstance(val, date):
+        return val
+    try:
+        return date.fromisoformat(str(val)[:10])
+    except ValueError:
+        return None
+
+
+def _birthday_in_year(bd: date, year: int) -> date:
+    try:
+        return bd.replace(year=year)
+    except ValueError:  # 29 February in a non-leap year
+        return date(year, 2, 28)
+
+
+def find_birthdays(
+    members: Sequence[DetectAsset],
+    start: datetime,
+    end: datetime,
+    window_days: int,
+) -> List[dict]:
+    """Birthdays of people *in the photos* that fall inside the group's span.
+
+    The window widens the span a little, since a party is often held on the
+    weekend before or after the actual date.
+    """
+    lo = start.date() - timedelta(days=window_days)
+    hi = end.date() + timedelta(days=window_days)
+    seen: Dict[str, dict] = {}
+    appearances: Counter = Counter()
+    for a in members:
+        for p in a.people or []:
+            pid, name = p.get("id"), p.get("name")
+            bd = _parse_birth_date(p.get("birth_date"))
+            if not pid or not name or not bd:
+                continue
+            appearances[pid] += 1
+            if pid in seen:
+                continue
+            for year in {lo.year, hi.year}:
+                day = _birthday_in_year(bd, year)
+                if lo <= day <= hi:
+                    seen[pid] = {
+                        "person_id": pid,
+                        "name": name,
+                        "age": year - bd.year,
+                        "date": day.isoformat(),
+                    }
+                    break
+    out = list(seen.values())
+    out.sort(key=lambda b: -appearances[b["person_id"]])
+    return out
+
+
+def pick_samples(members: Sequence[DetectAsset], n: int = 8) -> List[str]:
+    """Evenly spaced photos across the group (videos only as a fallback)."""
+    photos = [a for a in members if not a.is_video] or list(members)
+    if len(photos) <= n:
+        return [a.id for a in photos]
+    step = (len(photos) - 1) / (n - 1)
+    return [photos[round(i * step)].id for i in range(n)]
+
+
+_MONTHS = [
+    "January", "February", "March", "April", "May", "June",
+    "July", "August", "September", "October", "November", "December",
+]
+
+
+def _period_label(start: datetime, end: datetime) -> str:
+    if start.year == end.year and start.month == end.month:
+        return f"{_MONTHS[start.month - 1]} {start.year}"
+    if start.year == end.year:
+        return f"{_MONTHS[start.month - 1]}–{_MONTHS[end.month - 1]} {start.year}"
+    return f"{_MONTHS[start.month - 1]} {start.year}–{_MONTHS[end.month - 1]} {end.year}"
+
+
+def _join_names(names: List[str]) -> str:
+    if len(names) <= 1:
+        return "".join(names)
+    return ", ".join(names[:-1]) + " & " + names[-1]
+
+
+def _possessive(name: str) -> str:
+    return f"{name}'" if name.endswith("s") else f"{name}'s"
+
+
+def _ordinal(n: int) -> str:
+    if 10 <= n % 100 <= 20:
+        suffix = "th"
+    else:
+        suffix = {1: "st", 2: "nd", 3: "rd"}.get(n % 10, "th")
+    return f"{n}{suffix}"
+
+
+def suggest_name(
+    kind: str,
+    start: datetime,
+    end: datetime,
+    places: List[dict],
+    birthdays: List[dict],
+) -> str:
+    """A plain rule-based name; the AI can propose a nicer one later."""
+    period = _period_label(start, end)
+
+    if kind == "event":
+        if birthdays:
+            b = birthdays[0]
+            if b["age"] > 0:
+                return f"{_possessive(b['name'])} {_ordinal(b['age'])} birthday"
+            return f"{_possessive(b['name'])} birthday {start.year}"
+        md = (start.month, start.day)
+        if md in {(12, 24), (12, 25), (12, 26)}:
+            return f"Christmas {start.year}"
+        if md in {(12, 31), (1, 1)}:
+            return f"New Year's Eve {start.year if start.month == 12 else start.year - 1}"
+        return f"Event · {start.strftime('%d')} {_MONTHS[start.month - 1]} {start.year}"
+
+    countries = [p["country"] for p in places if p.get("country")]
+    distinct_countries = list(dict.fromkeys(countries))
+    cities = list(dict.fromkeys(p["city"] for p in places if p.get("city")))
+
+    if len(distinct_countries) >= 3:
+        where = _join_names(distinct_countries[:3])
+    elif cities:
+        where = _join_names(cities[:3])
+    elif distinct_countries:
+        where = _join_names(distinct_countries[:2])
+    else:
+        where = "Trip" if kind == "trip" else "Day trip"
+    return f"{where} · {period}"

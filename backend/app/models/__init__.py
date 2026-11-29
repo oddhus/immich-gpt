@@ -9,6 +9,7 @@ from .provider_config import ProviderConfig
 from .app_setting import AppSetting
 from .routing_example import RoutingExample
 from .routing_plan import RoutingPlan, RoutingPlanItem
+from .trip import Trip
 
 __all__ = [
     "User",
@@ -24,4 +25,5 @@ __all__ = [
     "RoutingExample",
     "RoutingPlan",
     "RoutingPlanItem",
+    "Trip",
 ]

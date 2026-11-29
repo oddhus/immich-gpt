@@ -97,6 +97,7 @@ class ImmichClient:
             "page": page,
             "size": page_size,
             "withExif": True,
+            "withPeople": True,
             "withArchived": True,
         }
         if asset_type:
@@ -327,6 +328,71 @@ class ImmichClient:
             if cr.status_code not in (200, 201):
                 raise ImmichError(f"Failed to create album '{album_name}': {cr.text}")
             return cr.json()
+
+    def create_album(
+        self,
+        album_name: str,
+        asset_ids: Optional[List[str]] = None,
+        description: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Create a new Immich album, optionally seeded with assets."""
+        body: Dict[str, Any] = {"albumName": album_name}
+        if asset_ids:
+            body["assetIds"] = asset_ids
+        if description:
+            body["description"] = description
+        with self._client_context() as client:
+            r = client.post("/api/albums", json=body)
+            if r.status_code not in (200, 201):
+                raise ImmichError(
+                    f"Failed to create album '{album_name}': {r.text}", r.status_code
+                )
+            return r.json()
+
+    # ------------------------------------------------------------------
+    # People (face recognition)
+    # ------------------------------------------------------------------
+
+    def list_people(self, with_hidden: bool = False, page_size: int = 500) -> List[Dict[str, Any]]:
+        """Return all recognised people, following Immich's pagination."""
+        people: List[Dict[str, Any]] = []
+        page = 1
+        with self._client_context() as client:
+            while True:
+                r = client.get(
+                    "/api/people",
+                    params={"page": page, "size": page_size, "withHidden": with_hidden},
+                )
+                if r.status_code != 200:
+                    raise ImmichError(f"Failed to list people: {r.text}", r.status_code)
+                data = r.json()
+                batch = data.get("people", []) if isinstance(data, dict) else data
+                people.extend(batch or [])
+                has_next = isinstance(data, dict) and data.get("hasNextPage")
+                if not has_next or not batch:
+                    break
+                page += 1
+        return people
+
+    def update_person_birth_date(self, person_id: str, birth_date: Optional[str]) -> Dict[str, Any]:
+        """Set (``YYYY-MM-DD``) or clear (``None``) a person's birth date."""
+        with self._client_context() as client:
+            r = client.put(f"/api/people/{person_id}", json={"birthDate": birth_date})
+            if r.status_code not in (200, 201):
+                raise ImmichError(
+                    f"Failed to update person {person_id}: {r.text}", r.status_code
+                )
+            return r.json()
+
+    def get_person_thumbnail(self, person_id: str) -> bytes:
+        with self._client_context() as client:
+            r = client.get(
+                f"/api/people/{person_id}/thumbnail",
+                headers={**self._headers, "Accept": "image/*"},
+            )
+            if r.status_code != 200:
+                raise ImmichError(f"Face thumbnail unavailable for {person_id}", r.status_code)
+            return r.content
 
     def trash_assets(self, asset_ids: List[str]) -> Dict[str, Any]:
         """Move assets to Immich trash.
