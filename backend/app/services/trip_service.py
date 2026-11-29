@@ -343,8 +343,15 @@ class TripService:
         try:
             remaining = immich_ids
             if not trip.immich_album_id:
+                # An earlier attempt may have created the album even though
+                # its reply never arrived (connection drop, restart).
+                found = self._find_marked_album(trip)
+                if found:
+                    trip.immich_album_id = found
+                    self.db.commit()
+            if not trip.immich_album_id:
                 first, remaining = immich_ids[:500], immich_ids[500:]
-                album = self.immich.create_album(album_name, first, trip.ai_description)
+                album = self.immich.create_album(album_name, first, album_description(trip))
                 album_id = album.get("id")
                 if not album_id:
                     raise ValueError("Immich did not return an album id")
@@ -372,6 +379,21 @@ class TripService:
         self.db.commit()
         return trip
 
+    def _find_marked_album(self, trip: Trip) -> Optional[str]:
+        """Id of an Immich album this app already created for *trip*, if any."""
+        marker = album_marker(trip)
+        try:
+            albums = self.immich.list_albums()
+        except Exception:
+            # Without album.read we can't look; creating is still correct in
+            # the normal case, so don't block on it.
+            logger.warning("Could not list Immich albums to check for trip %s", trip.id, exc_info=True)
+            return None
+        for a in albums or []:
+            if marker in (a.get("description") or ""):
+                return a.get("id")
+        return None
+
     def _audit(self, trip: Trip, status: str, details: dict, error: Optional[str] = None) -> None:
         self.db.add(AuditLog(
             id=str(uuid.uuid4()),
@@ -389,6 +411,17 @@ class TripService:
 def _chunks(items: List[str], size: int):
     for i in range(0, len(items), size):
         yield items[i:i + size]
+
+
+def album_marker(trip: Trip) -> str:
+    """Tag written into the album description so a retry can find the album
+    even if Immich's reply to "create album" was lost."""
+    return f"[immich-gpt trip {trip.id}]"
+
+
+def album_description(trip: Trip) -> str:
+    text = (trip.ai_description or "").strip()
+    return f"{text}\n\n{album_marker(trip)}" if text else album_marker(trip)
 
 
 def display_name(trip: Trip) -> str:

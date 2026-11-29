@@ -424,3 +424,85 @@ def test_late_photos_are_offered_to_existing_album(client, db):
     with patch("app.routers.trips._get_user_immich_client", return_value=MagicMock()):
         assert client.post(f"/api/trips/{tid}/apply").status_code == 400
     assert _detect(client)["albums_with_new_photos"] == 0
+
+
+# ---------------------------------------------------------------------------
+# Review round 2: restarts and lost "create album" replies
+# ---------------------------------------------------------------------------
+
+def test_lost_create_reply_reuses_marked_album(db):
+    import pytest
+    from app.services.trip_service import TripService, album_marker
+
+    trip, assets = _big_trip(db, n=20)
+    immich = MagicMock()
+    immich.list_albums.return_value = []
+    # Immich creates the album, but the reply never arrives.
+    immich.create_album.side_effect = ImmichError("Connection reset")
+    TripService(db, TEST_USER_ID, immich).apply(trip)
+    assert trip.status == "failed"
+    desc = immich.create_album.call_args.args[2]
+    assert album_marker(trip) in desc
+
+    retry = MagicMock()
+    retry.list_albums.return_value = [
+        {"id": "other", "albumName": "Rome · June 2025", "description": "made by hand"},
+        {"id": "album-lost", "albumName": "Rome · June 2025", "description": desc},
+    ]
+    TripService(db, TEST_USER_ID, retry).apply(trip)
+    retry.create_album.assert_not_called()
+    assert trip.immich_album_id == "album-lost"
+    assert trip.status == "applied"
+    added = [i for c in retry.add_asset_to_album.call_args_list for i in c.args[1]]
+    assert set(added) == {a.immich_id for a in assets}
+
+
+def test_album_description_keeps_ai_text_and_marker(db):
+    from app.services.trip_service import album_description, album_marker
+    trip, _ = _big_trip(db, n=3)
+    trip.ai_description = "Four days in Rome."
+    assert album_description(trip).startswith("Four days in Rome.")
+    assert album_description(trip).endswith(album_marker(trip))
+
+
+def test_create_proceeds_when_albums_cannot_be_listed(db):
+    from app.services.trip_service import TripService
+    trip, _ = _big_trip(db, n=3)
+    immich = MagicMock()
+    immich.list_albums.side_effect = ImmichError("missing album.read", 403)
+    immich.create_album.return_value = {"id": "new"}
+    TripService(db, TEST_USER_ID, immich).apply(trip)
+    assert trip.status == "applied" and trip.immich_album_id == "new"
+
+
+def test_startup_marks_interrupted_jobs_and_albums_failed(db):
+    from app.models.job_run import JobRun
+    from app.services.startup_recovery import recover_interrupted_work
+
+    def job(status):
+        j = JobRun(id=str(uuid.uuid4()), user_id=TEST_USER_ID, job_type="asset_sync", status=status, log_lines_json=[])
+        db.add(j)
+        return j
+
+    running, queued, paused, done = job("syncing_assets"), job("queued"), job("paused"), job("completed")
+    trip, _ = _big_trip(db, n=3)
+    trip.status = "applying"
+    db.commit()
+
+    result = recover_interrupted_work(db, redis_enabled=False)
+    assert result == {"jobs": 2, "trips": 1}
+    assert running.status == queued.status == "failed"
+    assert "restart" in running.message
+    assert running.log_lines_json[-1].endswith(running.message)
+    assert paused.status == "paused" and done.status == "completed"
+    assert trip.status == "failed" and "restart" in trip.error_message
+
+
+def test_startup_leaves_jobs_alone_with_redis(db):
+    from app.models.job_run import JobRun
+    from app.services.startup_recovery import recover_interrupted_work
+    j = JobRun(id="j1", user_id=TEST_USER_ID, job_type="asset_sync", status="queued", log_lines_json=[])
+    db.add(j)
+    db.commit()
+    assert recover_interrupted_work(db, redis_enabled=True)["jobs"] == 0
+    assert j.status == "queued"

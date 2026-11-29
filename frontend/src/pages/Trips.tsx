@@ -284,7 +284,17 @@ function TripCard({
               )}
             </>
           ) : trip.status === "applying" ? (
-            <span style={{ ...chip, padding: "6px 10px" }}>Creating album…</span>
+            <>
+              <span style={{ ...chip, padding: "6px 10px" }}>Creating album…</span>
+              <button
+                onClick={() => applyMut.mutate()}
+                disabled={applyMut.isPending}
+                title="If this has been stuck for a while, try again. An album that was already made is reused, not duplicated."
+                style={btn("transparent", "#e2e8f0", "1px solid #334155")}
+              >
+                {applyMut.isPending ? "Retrying…" : "Retry"}
+              </button>
+            </>
           ) : (
             <>
               <button onClick={() => applyMut.mutate()} disabled={applyMut.isPending || trip.status === "rejected"} style={btn("#16a34a")}>

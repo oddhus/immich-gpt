@@ -139,3 +139,15 @@ describe("Trips page", () => {
     expect(saved.home_locations).toEqual([{ name: "Home", latitude: 61.1, longitude: 0, radius_km: null }]);
   });
 });
+
+describe("Trips page: stuck album creation", () => {
+  it("offers a retry when an album has been creating for a while", async () => {
+    mocks.listTrips.mockResolvedValue([{ ...trip, status: "applying" }]);
+    mocks.applyTrip.mockRejectedValue({ response: { data: { detail: "This album is already being created" } } });
+    renderPage();
+    expect(await screen.findByText("Creating album…")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    await waitFor(() => expect(mocks.applyTrip).toHaveBeenCalledWith("t1"));
+    expect(await screen.findByRole("alert")).toHaveTextContent("already being created");
+  });
+});

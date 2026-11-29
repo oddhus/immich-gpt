@@ -60,8 +60,23 @@ logger = logging.getLogger(__name__)
 async def lifespan(app: FastAPI):
     init_db()
     _cleanup_expired_tokens()
+    _recover_interrupted_work()
     _start_background_workers()
     yield
+
+
+def _recover_interrupted_work() -> None:
+    """Mark jobs and album creations that a restart cut off as failed."""
+    from .database import SessionLocal
+    from .services.startup_recovery import recover_interrupted_work
+
+    db = SessionLocal()
+    try:
+        recover_interrupted_work(db, redis_enabled=bool(app_settings.REDIS_URL))
+    except Exception:
+        logger.exception("Could not recover interrupted work at startup")
+    finally:
+        db.close()
 
 
 def _start_background_workers() -> None:
