@@ -25,6 +25,7 @@ from .trip_detection import (
     DetectAsset,
     TripCandidate,
     detect_trips,
+    looks_shared,
     merge_settings,
 )
 
@@ -115,6 +116,7 @@ def to_detect_asset(asset: Asset, birthdays: Optional[Dict[str, str]] = None) ->
         country=asset.country,
         is_video=(asset.asset_type or "").upper() == "VIDEO",
         is_screenshot=_is_screenshot(asset),
+        is_shared=looks_shared(asset.original_filename),
         people=people,
     )
 
@@ -172,7 +174,9 @@ class TripService:
                 skipped += 1
             elif trip.immich_album_id:
                 # Already an album: offer photos that are not in it yet.
-                extra = [aid for aid in cand.asset_ids if aid not in existing_sets[trip.id]]
+                trip.shared_asset_ids_json = _merge_ids(trip.shared_asset_ids_json, cand.shared_asset_ids)
+                offered = list(cand.asset_ids) + (list(trip.shared_asset_ids_json or []) if trip.include_shared else [])
+                extra = [aid for aid in dict.fromkeys(offered) if aid not in existing_sets[trip.id]]
                 trip.pending_asset_ids_json = extra or None
                 if extra:
                     albums_with_new += 1
@@ -236,6 +240,8 @@ class TripService:
         trip.birthdays_json = cand.birthdays
         trip.max_distance_km = cand.max_distance_km
         trip.suggested_name = cand.suggested_name
+        trip.shared_asset_ids_json = cand.shared_asset_ids or None
+        trip.face_matched_asset_ids_json = cand.face_matched_asset_ids or None
 
     def _to_row(self, cand: TripCandidate) -> Trip:
         return Trip(
@@ -247,6 +253,9 @@ class TripService:
             end_at=cand.end_at,
             asset_count=len(cand.asset_ids),
             asset_ids_json=cand.asset_ids,
+            shared_asset_ids_json=cand.shared_asset_ids or None,
+            face_matched_asset_ids_json=cand.face_matched_asset_ids or None,
+            include_shared=False,
             sample_asset_ids_json=cand.sample_asset_ids,
             places_json=cand.places,
             people_json=cand.people,
@@ -326,7 +335,9 @@ class TripService:
         wanted = (
             list(trip.pending_asset_ids_json or [])
             if adding_new_only
-            else list(trip.asset_ids_json or []) + list(trip.pending_asset_ids_json or [])
+            else list(trip.asset_ids_json or [])
+            + list(trip.pending_asset_ids_json or [])
+            + (list(trip.shared_asset_ids_json or []) if trip.include_shared else [])
         )
         immich_ids = [
             a.immich_id for a in self.db.query(Asset).filter(
@@ -360,7 +371,11 @@ class TripService:
             for chunk in _chunks(remaining, 500):
                 self.immich.add_asset_to_album(trip.immich_album_id, chunk)
 
-            all_ids = list(dict.fromkeys(list(trip.asset_ids_json or []) + list(trip.pending_asset_ids_json or [])))
+            all_ids = list(dict.fromkeys(
+                list(trip.asset_ids_json or [])
+                + list(trip.pending_asset_ids_json or [])
+                + (list(trip.shared_asset_ids_json or []) if trip.include_shared else [])
+            ))
             trip.asset_ids_json = all_ids
             trip.asset_count = len(all_ids)
             trip.pending_asset_ids_json = None
@@ -406,6 +421,30 @@ class TripService:
             source="trips",
             level="info" if status == "success" else "error",
         ))
+
+
+def _merge_ids(old: Optional[List[str]], new: List[str]) -> Optional[List[str]]:
+    merged = list(dict.fromkeys(list(old or []) + list(new or [])))
+    return merged or None
+
+
+def set_include_shared(trip: Trip, include: bool) -> None:
+    """Opt shared (chat-app) photos in or out of a trip's album.
+
+    For an album that already exists, opting in offers the shared photos as
+    new photos to add.  Opting out never removes photos from Immich.
+    """
+    trip.include_shared = include
+    if trip.status != "applied":
+        return
+    in_album = set(trip.asset_ids_json or [])
+    pending = [a for a in (trip.pending_asset_ids_json or [])]
+    shared = [a for a in (trip.shared_asset_ids_json or []) if a not in in_album]
+    if include:
+        pending = list(dict.fromkeys(pending + shared))
+    else:
+        pending = [a for a in pending if a not in set(shared)]
+    trip.pending_asset_ids_json = pending or None
 
 
 def _chunks(items: List[str], size: int):

@@ -24,6 +24,7 @@ How it works
 from __future__ import annotations
 
 import math
+import re
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
@@ -74,6 +75,8 @@ class DetectAsset:
     country: Optional[str] = None
     is_video: bool = False
     is_screenshot: bool = False
+    # Received through a chat / social app (WhatsApp, Snapchat, ...).
+    is_shared: bool = False
     people: List[dict] = field(default_factory=list)  # [{"id","name","birth_date"}]
 
     @property
@@ -105,10 +108,37 @@ class TripCandidate:
     birthdays: List[dict]
     max_distance_km: Optional[float]
     suggested_name: str
+    # Chat/social-app photos received during the group's time span. Their
+    # timestamps are arrival times, so they are only offered, not included.
+    shared_asset_ids: List[str] = field(default_factory=list)
+    # Chat photos showing only people from the group's own photos: included.
+    face_matched_asset_ids: List[str] = field(default_factory=list)
 
     @property
     def nights(self) -> int:
         return (self.end_at.date() - self.start_at.date()).days
+
+
+# File names chat and social apps give to photos they save. Matched only for
+# photos without GPS; the apps strip location (and the capture time).
+_SHARED_NAME_PATTERNS = [
+    re.compile(p, re.IGNORECASE) for p in (
+        r"-WA\d{3,}",                                  # WhatsApp (Android): IMG-20261003-WA0005.jpg
+        r"^WhatsApp (Image|Video)",                    # WhatsApp (iOS / desktop)
+        r"^Snapchat-\d+",                              # Snapchat
+        r"^received_\d+",                              # Facebook Messenger
+        r"^FB_IMG_\d+",                                # Facebook
+        r"^n\d{6,}_\d+_\d+",                           # old Facebook downloads
+        r"^signal-\d{4}-\d{2}-\d{2}",                  # Signal
+        r"^(photo|video)_\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}",  # Telegram desktop
+    )
+]
+
+
+def looks_shared(filename: Optional[str]) -> bool:
+    """True for file names that chat/social apps give to received photos."""
+    name = filename or ""
+    return any(p.search(name) for p in _SHARED_NAME_PATTERNS)
 
 
 # ---------------------------------------------------------------------------
@@ -228,17 +258,23 @@ def detect_trips(
 ) -> List[TripCandidate]:
     """Group assets into trips (and optionally home events)."""
     cfg = merge_settings(settings)
-    usable = sorted(
+    everything = sorted(
         (a for a in assets if a.taken_at is not None and not a.is_screenshot),
         key=lambda a: (a.taken_at, a.id),
     )
+    # Photos received through chat apps carry the time they arrived, not
+    # when they were taken, so they never decide a group on their own.
+    # They are offered alongside a group instead (see ``shared_asset_ids``).
+    shared = [a for a in everything if a.is_shared and not a.has_gps]
+    shared_ids = {a.id for a in shared}
+    usable = [a for a in everything if a.id not in shared_ids]
     if not usable:
         return []
 
     homes = resolve_homes(usable, cfg)
     if not homes:
         # No GPS anywhere — trips cannot be told apart from home life.
-        return _detect_events(usable, set(), cfg) if cfg["detect_home_events"] else []
+        return _detect_events(usable, set(), cfg, shared) if cfg["detect_home_events"] else []
 
     gps_points = [a for a in usable if a.has_gps]
     no_gps = [a for a in usable if not a.has_gps]
@@ -267,18 +303,21 @@ def detect_trips(
         cand = _build_candidate(
             kind, members, cfg,
             max_distance_km=round(max(distances), 1) if distances else None,
+            shared=shared,
         )
         candidates.append(cand)
         claimed.update(a.id for a in members)
 
     if cfg["detect_home_events"]:
-        candidates.extend(_detect_events(usable, claimed, cfg))
+        candidates.extend(_detect_events(usable, claimed, cfg, shared))
 
     candidates.sort(key=lambda c: c.start_at)
     return candidates
 
 
-def _detect_events(usable: List[DetectAsset], claimed: set, cfg: dict) -> List[TripCandidate]:
+def _detect_events(
+    usable: List[DetectAsset], claimed: set, cfg: dict, shared: List[DetectAsset],
+) -> List[TripCandidate]:
     gap = timedelta(hours=float(cfg["event_gap_hours"]))
     remaining = [a for a in usable if a.id not in claimed]
     events: List[TripCandidate] = []
@@ -286,7 +325,7 @@ def _detect_events(usable: List[DetectAsset], claimed: set, cfg: dict) -> List[T
 
     def flush():
         if len(burst) >= int(cfg["event_min_assets"]):
-            events.append(_build_candidate("event", list(burst), cfg, max_distance_km=None))
+            events.append(_build_candidate("event", list(burst), cfg, max_distance_km=None, shared=shared))
 
     for a in remaining:
         if burst and a.taken_at - burst[-1].taken_at > gap:
@@ -302,16 +341,28 @@ def _detect_events(usable: List[DetectAsset], claimed: set, cfg: dict) -> List[T
 # Candidate details: places, people, birthdays, samples, names
 # ---------------------------------------------------------------------------
 
-def _build_candidate(kind: str, members: List[DetectAsset], cfg: dict, max_distance_km) -> TripCandidate:
+def _build_candidate(
+    kind: str,
+    members: List[DetectAsset],
+    cfg: dict,
+    max_distance_km,
+    shared: Sequence[DetectAsset] = (),
+) -> TripCandidate:
     start, end = members[0].taken_at, members[-1].taken_at
     places = summarize_places(members)
     people = summarize_people(members)
     birthdays = find_birthdays(members, start, end, int(cfg["birthday_window_days"]))
+    in_span = [a for a in shared if start <= a.taken_at <= end]
+    face_matched, offered = split_shared_by_faces(members, in_span)
     return TripCandidate(
         kind=kind,
         start_at=start,
         end_at=end,
-        asset_ids=[a.id for a in members],
+        # Face-matched chat photos join the group, but only after the size
+        # rules above were met by the user's own photos.
+        asset_ids=[a.id for a in members] + [a.id for a in face_matched],
+        shared_asset_ids=[a.id for a in offered],
+        face_matched_asset_ids=[a.id for a in face_matched],
         sample_asset_ids=pick_samples(members),
         places=places,
         people=people,
@@ -319,6 +370,27 @@ def _build_candidate(kind: str, members: List[DetectAsset], cfg: dict, max_dista
         max_distance_km=max_distance_km,
         suggested_name=suggest_name(kind, start, end, places, birthdays),
     )
+
+
+def split_shared_by_faces(
+    members: Sequence[DetectAsset],
+    shared: Sequence[DetectAsset],
+):
+    """Split chat-app photos into (face-matched, offered).
+
+    A shared photo is face-matched when it shows at least one recognised
+    person and *everyone* in it also appears in the group's own photos;
+    then it was very likely sent from the same trip or event.  Photos with
+    someone who isn't in the group, or with no faces at all, are only
+    offered.  Matching uses Immich person ids, so unnamed faces count too.
+    """
+    present = {p.get("id") for a in members for p in (a.people or []) if p.get("id")}
+    matched: List[DetectAsset] = []
+    offered: List[DetectAsset] = []
+    for a in shared:
+        ids = {p.get("id") for p in (a.people or []) if p.get("id")}
+        (matched if ids and ids <= present else offered).append(a)
+    return matched, offered
 
 
 def summarize_places(members: Sequence[DetectAsset], limit: int = 6) -> List[dict]:

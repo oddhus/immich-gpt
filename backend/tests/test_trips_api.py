@@ -506,3 +506,79 @@ def test_startup_leaves_jobs_alone_with_redis(db):
     db.commit()
     assert recover_interrupted_work(db, redis_enabled=True)["jobs"] == 0
     assert j.status == "queued"
+
+
+# ---------------------------------------------------------------------------
+# Shared (chat-app) photos
+# ---------------------------------------------------------------------------
+
+def _seed_with_whatsapp(db):
+    trip_assets = _seed_library(db)
+    wa = [
+        _asset(db, datetime(2025, 6, 11, 12) + timedelta(minutes=i), filename=f"IMG-20250611-WA{i:04d}.jpg",
+               people=[{"id": "p-grandpa", "name": "Oddvar", "birth_date": None}])
+        for i in range(6)
+    ]
+    db.commit()
+    return trip_assets, wa
+
+
+def test_whatsapp_photos_are_offered_and_can_be_included(client, db):
+    trip_assets, wa = _seed_with_whatsapp(db)
+    _detect(client)
+    t = client.get("/api/trips").json()[0]
+    assert t["asset_count"] == len(trip_assets)
+    assert t["shared_asset_count"] == 6 and t["include_shared"] is False
+    assert set(t["shared_sample_ids"]) == {a.id for a in wa}
+
+    # Left out by default...
+    immich = MagicMock()
+    immich.list_albums.return_value = []
+    immich.create_album.return_value = {"id": "al"}
+    with patch("app.routers.trips._get_user_immich_client", return_value=immich):
+        client.post(f"/api/trips/{t['id']}/apply")
+    sent = set(immich.create_album.call_args.args[1])
+    assert sent == {a.immich_id for a in trip_assets}
+
+    # ...and opting in afterwards offers them as new photos for the album.
+    r = client.patch(f"/api/trips/{t['id']}", json={"include_shared": True}).json()
+    assert r["include_shared"] is True and r["pending_asset_count"] == 6
+    top_up = MagicMock()
+    with patch("app.routers.trips._get_user_immich_client", return_value=top_up):
+        client.post(f"/api/trips/{t['id']}/apply")
+    assert set(top_up.add_asset_to_album.call_args.args[1]) == {a.immich_id for a in wa}
+
+    # Opting out again doesn't remove anything, and re-detection keeps the choice.
+    _detect(client)
+    assert client.get(f"/api/trips/{t['id']}").json()["include_shared"] is True
+
+
+def test_included_shared_photos_go_into_new_album(client, db):
+    trip_assets, wa = _seed_with_whatsapp(db)
+    _detect(client)
+    tid = client.get("/api/trips").json()[0]["id"]
+    client.patch(f"/api/trips/{tid}", json={"include_shared": True})
+    immich = MagicMock()
+    immich.list_albums.return_value = []
+    immich.create_album.return_value = {"id": "al"}
+    with patch("app.routers.trips._get_user_immich_client", return_value=immich):
+        r = client.post(f"/api/trips/{tid}/apply").json()
+    assert set(immich.create_album.call_args.args[1]) == {a.immich_id for a in trip_assets + wa}
+    assert r["asset_count"] == len(trip_assets) + len(wa)
+
+
+def test_face_matched_whatsapp_photos_are_added(client, db):
+    kid = {"id": "p-kid", "name": "Tuva", "birth_date": None}
+    for d in range(90):
+        _asset(db, datetime(2025, 1, 1, 9) + timedelta(days=d), OSLO, "Oslo", "Norway")
+    own = [
+        _asset(db, datetime(2025, 6, 10 + d, 10) + timedelta(minutes=30 * i), ROME, "Rome", "Italy", people=[kid])
+        for d in range(4) for i in range(8)
+    ]
+    wa = [_asset(db, datetime(2025, 6, 11, 12, i), filename=f"IMG-20250611-WA{i:04d}.jpg", people=[kid]) for i in range(4)]
+    db.commit()
+    _detect(client)
+    t = client.get("/api/trips").json()[0]
+    assert t["face_matched_count"] == 4
+    assert t["shared_asset_count"] == 0
+    assert t["asset_count"] == len(own) + 4

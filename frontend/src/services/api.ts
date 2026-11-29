@@ -311,7 +311,7 @@ export const saveTripSettings = (data: TripSettings): Promise<TripSettings> =>
 
 export const updateTrip = (
   id: string,
-  data: { name?: string | null; status?: "suggested" | "approved" | "rejected" }
+  data: { name?: string | null; status?: "suggested" | "approved" | "rejected"; include_shared?: boolean }
 ): Promise<Trip> => api.patch(`/trips/${id}`, data).then((r) => r.data);
 
 export const suggestTripName = (id: string): Promise<Trip> =>

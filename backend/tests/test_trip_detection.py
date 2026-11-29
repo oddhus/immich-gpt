@@ -1,6 +1,8 @@
 """Unit tests for the pure trip/event grouping rules."""
 from datetime import datetime, timedelta
 
+import pytest
+
 from app.services.trip_detection import (
     DetectAsset,
     detect_home,
@@ -233,3 +235,91 @@ def test_no_gps_library_only_finds_events():
 def test_zero_zero_gps_is_treated_as_missing():
     a = _a(datetime(2025, 1, 1), (0.0, 0.0))
     assert not a.has_gps
+
+
+# --- photos received in chat apps -------------------------------------------
+
+from app.services.trip_detection import looks_shared, split_shared_by_faces
+
+KID = {"id": "p-kid", "name": "Tuva"}
+MUM = {"id": "p-mum", "name": "Torhild"}
+GRANDPA = {"id": "p-grandpa", "name": "Oddvar"}
+
+
+@pytest.mark.parametrize("name", [
+    "IMG-20261003-WA0005.jpg", "VID-20261012-WA0015.mp4", "WhatsApp Image 2025-05-01 at 10.00.00.jpeg",
+    "Snapchat-2131100017.mp4", "received_1258673152135433.jpeg", "signal-2025-07-18-20-46-56-274(1).jpg",
+    "FB_IMG_1600000000000.jpg", "n756570656_5223480_4052.jpg", "photo_2024-05-01_12-00-00.jpg",
+])
+def test_chat_app_names_are_shared(name):
+    assert looks_shared(name)
+
+
+@pytest.mark.parametrize("name", [
+    "20261003_143012.jpg", "IMG_0220.mp4", "IMG_20261121_160754.jpg", "DSC04067.jpg", "PXL_20250101_101010.jpg",
+    "_1110112.JPG", "Screenshot_20260911_161234.jpg", None,
+])
+def test_camera_names_are_not_shared(name):
+    assert not looks_shared(name)
+
+
+def _away_day_trip(people=None):
+    # A Bergen-like day trip ~130 km from home, own photos with GPS + faces.
+    cabin = (61.10, 10.47)
+    return [
+        _a(datetime(2025, 10, 3, 14) + timedelta(minutes=5 * i), cabin, "Lillehammer", "Norway",
+           people=people if people is not None else [KID, MUM])
+        for i in range(30)
+    ]
+
+
+DAY_TRIPS = {**NO_EVENTS, "include_day_trips": True, "day_trip_min_assets": 25}
+
+
+def test_shared_photos_are_offered_not_included():
+    home = _home_life(datetime(2025, 1, 1), 120)
+    own = _away_day_trip()
+    # Grandparents' photos from elsewhere, received during the day trip.
+    elsewhere = [_a(datetime(2025, 10, 3, 15, 0, i), is_shared=True, people=[GRANDPA]) for i in range(25)]
+    result = detect_trips(home + own + elsewhere, DAY_TRIPS)
+    assert len(result) == 1
+    t = result[0]
+    assert set(t.asset_ids) == {a.id for a in own}
+    assert set(t.shared_asset_ids) == {a.id for a in elsewhere}
+    assert t.face_matched_asset_ids == []
+    assert all(s not in t.sample_asset_ids for s in t.shared_asset_ids)
+
+
+def test_shared_photos_with_only_trip_people_are_added():
+    home = _home_life(datetime(2025, 1, 1), 120)
+    own = _away_day_trip()
+    same_people = [_a(datetime(2025, 10, 3, 15, 0, i), is_shared=True, people=[KID]) for i in range(5)]
+    mixed = [_a(datetime(2025, 10, 3, 15, 1, i), is_shared=True, people=[KID, GRANDPA]) for i in range(3)]
+    no_faces = [_a(datetime(2025, 10, 3, 15, 2, i), is_shared=True) for i in range(4)]
+    t = detect_trips(home + own + same_people + mixed + no_faces, DAY_TRIPS)[0]
+    assert set(t.face_matched_asset_ids) == {a.id for a in same_people}
+    assert {a.id for a in same_people} <= set(t.asset_ids)
+    assert set(t.shared_asset_ids) == {a.id for a in mixed + no_faces}
+
+
+def test_shared_photos_do_not_make_a_trip_big_enough():
+    home = _home_life(datetime(2025, 1, 1), 120)
+    own = _away_day_trip()[:10]  # below the day-trip minimum on its own
+    same_people = [_a(datetime(2025, 10, 3, 15, 0, i), is_shared=True, people=[KID]) for i in range(30)]
+    assert detect_trips(home + own + same_people, DAY_TRIPS) == []
+
+
+def test_burst_of_received_photos_is_not_an_event():
+    home = _home_life(datetime(2025, 1, 1), 120, per_day=1)
+    forwarded = [_a(datetime(2025, 3, 1, 20, 0, i), is_shared=True) for i in range(40)]
+    assert [t for t in detect_trips(home + forwarded) if t.kind == "event"] == []
+
+
+
+def test_shared_name_with_gps_is_treated_as_own_photo():
+    # Rare: the app kept the location, so the photo can place itself.
+    home = _home_life(datetime(2025, 1, 1), 120)
+    own = _away_day_trip()
+    with_gps = _a(datetime(2025, 10, 3, 15), (61.10, 10.47), is_shared=True)
+    t = detect_trips(home + own + [with_gps], DAY_TRIPS)[0]
+    assert with_gps.id in t.asset_ids and with_gps.id not in t.shared_asset_ids

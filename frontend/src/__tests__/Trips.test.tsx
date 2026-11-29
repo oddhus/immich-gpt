@@ -30,6 +30,10 @@ const trip: Trip = {
   end_at: "2025-06-14T15:00:00",
   asset_count: 42,
   pending_asset_count: 0,
+  shared_asset_count: 0,
+  face_matched_count: 0,
+  shared_sample_ids: [],
+  include_shared: false,
   sample_asset_ids: ["a1", "a2"],
   places: [{ city: "Rome", country: "Italy", count: 40 }],
   people: [{ id: "p1", name: "Emma", count: 12 }],
@@ -149,5 +153,18 @@ describe("Trips page: stuck album creation", () => {
     fireEvent.click(screen.getByRole("button", { name: "Retry" }));
     await waitFor(() => expect(mocks.applyTrip).toHaveBeenCalledWith("t1"));
     expect(await screen.findByRole("alert")).toHaveTextContent("already being created");
+  });
+});
+
+describe("Trips page: shared chat-app photos", () => {
+  it("lists shared photos apart and lets the user include them", async () => {
+    mocks.listTrips.mockResolvedValue([{ ...trip, shared_asset_count: 25, shared_sample_ids: ["w1", "w2"] }]);
+    mocks.updateTrip.mockResolvedValue({ ...trip, include_shared: true });
+    renderPage();
+    expect(await screen.findByText(/25 shared photos from chat apps/)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Show" }));
+    expect(screen.getByText("+23 more")).toBeInTheDocument();
+    fireEvent.click(screen.getByLabelText("Include in album"));
+    await waitFor(() => expect(mocks.updateTrip).toHaveBeenCalledWith("t1", { include_shared: true }));
   });
 });

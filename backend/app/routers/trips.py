@@ -19,6 +19,7 @@ from ..services.trip_service import (
     display_name,
     get_trip_settings,
     save_trip_settings,
+    set_include_shared,
 )
 
 router = APIRouter(prefix="/api/trips", tags=["trips"])
@@ -78,6 +79,10 @@ class TripOut(BaseModel):
     end_at: Optional[datetime]
     asset_count: int
     pending_asset_count: int
+    shared_asset_count: int
+    face_matched_count: int
+    shared_sample_ids: List[str]
+    include_shared: bool
     sample_asset_ids: List[str]
     places: list
     people: list
@@ -96,11 +101,13 @@ class TripOut(BaseModel):
 class TripDetailOut(TripOut):
     asset_ids: List[str]
     pending_asset_ids: List[str]
+    shared_asset_ids: List[str]
 
 
 class TripUpdate(BaseModel):
     name: Optional[str] = Field(default=None, max_length=120)
     status: Optional[Literal["suggested", "approved", "rejected"]] = None
+    include_shared: Optional[bool] = None
 
 
 def _out(t: Trip, detail: bool = False):
@@ -112,6 +119,10 @@ def _out(t: Trip, detail: bool = False):
         end_at=t.end_at,
         asset_count=t.asset_count or 0,
         pending_asset_count=len(t.pending_asset_ids_json or []),
+        shared_asset_count=len(t.shared_asset_ids_json or []),
+        face_matched_count=len(t.face_matched_asset_ids_json or []),
+        shared_sample_ids=(t.shared_asset_ids_json or [])[:12],
+        include_shared=bool(t.include_shared),
         sample_asset_ids=t.sample_asset_ids_json or [],
         places=t.places_json or [],
         people=t.people_json or [],
@@ -130,6 +141,7 @@ def _out(t: Trip, detail: bool = False):
         return TripDetailOut(
             asset_ids=t.asset_ids_json or [],
             pending_asset_ids=t.pending_asset_ids_json or [],
+            shared_asset_ids=t.shared_asset_ids_json or [],
             **data,
         )
     return TripOut(**data)
@@ -206,6 +218,8 @@ def update_trip(
         t.name = (body.name or "").strip() or None
     if body.status:
         t.status = body.status
+    if body.include_shared is not None:
+        set_include_shared(t, body.include_shared)
     db.commit()
     return _out(t)
 

@@ -2,7 +2,7 @@ import React, { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   Cake, CalendarDays, Check, ChevronDown, ChevronRight, FolderPlus, Home, Images,
-  MapPin, Plus, Search, Sparkles, Trash2, Users, X,
+  MapPin, MessageCircle, Plus, Search, Sparkles, Trash2, Users, X,
 } from "lucide-react";
 import {
   applyTrip,
@@ -322,6 +322,65 @@ function TripCard({
       {trip.sample_asset_ids.length > 0 && (
         <div style={{ display: "flex", gap: 6, marginTop: 12, overflowX: "auto" }}>
           {trip.sample_asset_ids.map((id) => <Thumbnail key={id} assetId={id} size={84} />)}
+        </div>
+      )}
+      {trip.face_matched_count > 0 && (
+        <div style={{ marginTop: 8 }}>
+          <span style={{ ...chip, color: "#86efac" }} title="Photos received in chat apps during the trip that show only people who are also in your own photos from it.">
+            <MessageCircle size={11} /> {trip.face_matched_count} chat photo{trip.face_matched_count === 1 ? "" : "s"} added: same people
+          </span>
+        </div>
+      )}
+      {trip.shared_asset_count > 0 && (
+        <SharedPhotos trip={trip} onChanged={onChanged} onError={onError} />
+      )}
+    </div>
+  );
+}
+
+/** Photos received in chat apps during the trip: shown apart, opt-in only. */
+function SharedPhotos({
+  trip, onChanged, onError,
+}: { trip: Trip; onChanged: () => void; onError: (msg: string) => void }) {
+  const [open, setOpen] = useState(false);
+  const toggleMut = useMutation({
+    mutationFn: (include: boolean) => updateTrip(trip.id, { include_shared: include }),
+    onSuccess: () => onChanged(),
+    onError: (e) => onError(formatApiError(e, "Could not update")),
+  });
+  const more = trip.shared_asset_count - trip.shared_sample_ids.length;
+  const n = trip.shared_asset_count;
+
+  return (
+    <div style={{ marginTop: 10, paddingTop: 10, borderTop: "1px dashed #1e293b" }}>
+      <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+        <span style={{ ...chip, color: "#a5b4fc" }} title="Received in WhatsApp, Snapchat, Messenger or Signal during the trip. They show someone who is not in your own trip photos, or no faces at all, and their time is when they arrived, not when they were taken.">
+          <MessageCircle size={11} /> {n} shared photo{n === 1 ? "" : "s"} from chat apps
+        </span>
+        <button
+          onClick={() => setOpen((v) => !v)}
+          aria-expanded={open}
+          style={{ ...btn("transparent", "#94a3b8"), padding: "2px 6px", fontSize: 11 }}
+        >
+          {open ? "Hide" : "Show"}
+        </button>
+        <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12, color: "#cbd5e1", cursor: "pointer" }}>
+          <input
+            type="checkbox"
+            checked={trip.include_shared}
+            disabled={toggleMut.isPending}
+            onChange={(e) => toggleMut.mutate(e.target.checked)}
+          />
+          Include in album
+        </label>
+        {!trip.include_shared && (
+          <span style={{ fontSize: 11, color: "#64748b" }}>Left out: other people or no faces, so they may be from somewhere else.</span>
+        )}
+      </div>
+      {open && (
+        <div style={{ display: "flex", gap: 6, marginTop: 8, overflowX: "auto", alignItems: "center" }}>
+          {trip.shared_sample_ids.map((id) => <Thumbnail key={id} assetId={id} size={64} />)}
+          {more > 0 && <span style={{ fontSize: 11, color: "#64748b", whiteSpace: "nowrap" }}>+{more} more</span>}
         </div>
       )}
     </div>

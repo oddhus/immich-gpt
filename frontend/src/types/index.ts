@@ -245,6 +245,12 @@ export interface Trip {
   asset_count: number;
   /** Photos found after the album was created, not in it yet. */
   pending_asset_count: number;
+  /** Photos received in chat apps during the trip; added only when include_shared. */
+  shared_asset_count: number;
+  /** Chat photos added automatically: everyone in them is also in the trip's own photos. */
+  face_matched_count: number;
+  shared_sample_ids: string[];
+  include_shared: boolean;
   sample_asset_ids: string[];
   places: TripPlace[];
   people: TripPerson[];

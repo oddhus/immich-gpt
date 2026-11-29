@@ -1,4 +1,4 @@
-from sqlalchemy import Column, String, Integer, Float, Text, DateTime, JSON
+from sqlalchemy import Column, String, Integer, Float, Text, DateTime, JSON, Boolean
 from sqlalchemy.sql import func
 from ..database import Base
 
@@ -26,6 +26,13 @@ class Trip(Base):
     sample_asset_ids_json = Column(JSON, nullable=True)   # local Asset.id values
     # Photos found by a later detection run that are not in the album yet.
     pending_asset_ids_json = Column(JSON, nullable=True)
+    # Chat/social-app photos (WhatsApp, Snapchat, ...) received during the
+    # trip. Only added to the album when the user ticks include_shared.
+    shared_asset_ids_json = Column(JSON, nullable=True)
+    include_shared = Column(Boolean, nullable=False, default=False)
+    # Chat photos added automatically because they show only people who are
+    # in the trip's own photos (already part of asset_ids_json).
+    face_matched_asset_ids_json = Column(JSON, nullable=True)
 
     places_json = Column(JSON, nullable=True)     # [{"city", "country", "count"}]
     people_json = Column(JSON, nullable=True)     # [{"id", "name", "count"}]
