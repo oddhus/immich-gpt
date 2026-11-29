@@ -245,11 +245,18 @@ def list_provider_models(
             return [{"id": m["id"], "name": m.get("name", m["id"])} for m in data]
         elif provider_name == "ollama":
             import httpx
-            base = row.base_url or "http://localhost:11434"
+            base = (row.base_url or "http://localhost:11434").rstrip("/")
+            if base.endswith("/v1"):
+                base = base[:-3]
             r = httpx.get(f"{base}/api/tags", timeout=10)
+            if r.status_code == 200:  # Ollama
+                models = r.json().get("models", [])
+                return [{"id": m["name"], "name": m["name"]} for m in models]
+            # llama.cpp llama-server, llama-swap, LM Studio: OpenAI-style list
+            r = httpx.get(f"{base}/v1/models", timeout=10)
             r.raise_for_status()
-            models = r.json().get("models", [])
-            return [{"id": m["name"], "name": m["name"]} for m in models]
+            data = r.json().get("data", [])
+            return [{"id": m["id"], "name": m.get("name") or m["id"]} for m in data]
         else:
             raise HTTPException(status_code=400, detail=f"Model listing not supported for {provider_name}")
     except HTTPException:

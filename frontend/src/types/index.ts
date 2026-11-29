@@ -45,6 +45,7 @@ export interface ProviderConfig {
   base_url?: string;
   model_name?: string;
   has_api_key: boolean;
+  extra_config?: { supports_images?: boolean } | null;
   created_at: string;
   updated_at: string;
 }

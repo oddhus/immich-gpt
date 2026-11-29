@@ -1,4 +1,4 @@
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 from typing import Optional, Any, Dict
 from datetime import datetime
 
@@ -30,6 +30,7 @@ class ProviderConfigOut(BaseModel):
     base_url: Optional[str]
     model_name: Optional[str]
     has_api_key: bool
+    extra_config: Optional[Dict[str, Any]] = Field(default=None, validation_alias="extra_config_json")
     created_at: datetime
     updated_at: datetime
 

@@ -128,6 +128,8 @@ interface ProviderForm {
   base_url: string;
   enabled: boolean;
   is_default: boolean;
+  /** Ollama / local servers: always send photos, whatever the model is called. */
+  supports_images: boolean;
 }
 
 function ModelPickerForm({
@@ -150,7 +152,7 @@ function ModelPickerForm({
 
   const providerLabels: Record<string, string> = {
     openai: "OpenAI",
-    ollama: "Ollama",
+    ollama: "Local server (llama.cpp / Ollama)",
     openrouter: "OpenRouter",
   };
 
@@ -174,7 +176,7 @@ function ModelPickerForm({
             style={_inputStyle}
           >
             <option value="openai">OpenAI</option>
-            <option value="ollama">Ollama</option>
+            <option value="ollama">Local server (llama.cpp / Ollama)</option>
             <option value="openrouter">OpenRouter</option>
           </select>
         )}
@@ -205,6 +207,7 @@ const EMPTY_FORM: ProviderForm = {
   base_url: "",
   enabled: true,
   is_default: true,
+  supports_images: false,
 };
 
 function ProviderFormPanel({
@@ -242,9 +245,20 @@ function ProviderFormPanel({
       {form.provider_name === "ollama" && (
         <div style={{ marginBottom: 12 }}>
           <label style={{ fontSize: 12, color: "#64748b", display: "block", marginBottom: 4 }}>Base URL</label>
-          <input value={form.base_url} onChange={(e) => setForm((f) => ({ ...f, base_url: e.target.value }))} style={inputStyle} placeholder="http://localhost:11434" />
+          <input value={form.base_url} onChange={(e) => setForm((f) => ({ ...f, base_url: e.target.value }))} style={inputStyle} placeholder="http://192.168.1.x:8081 (llama-server / llama-swap) or :11434 (Ollama)" />
           <div style={{ fontSize: 11, color: "#475569", marginTop: 4 }}>
-            Ollama is self-hosted and does not require an API key.
+            Any self-hosted server with an OpenAI-compatible API: llama.cpp&apos;s llama-server, llama-swap, Ollama or LM Studio. No API key needed.
+          </div>
+          <label style={{ display: "flex", alignItems: "center", gap: 6, cursor: "pointer", marginTop: 10 }}>
+            <input
+              type="checkbox"
+              checked={form.supports_images}
+              onChange={(e) => setForm((f) => ({ ...f, supports_images: e.target.checked }))}
+            />
+            <span style={{ fontSize: 13, color: "#94a3b8" }}>Model can see images (send photos to it)</span>
+          </label>
+          <div style={{ fontSize: 11, color: "#475569", marginTop: 4 }}>
+            Leave off to guess from the model name (llava, qwen-vl, gemma3 …). Turn on for vision models whose name doesn&apos;t say so.
           </div>
         </div>
       )}
@@ -309,6 +323,7 @@ function ProvidersSection() {
       base_url: p.base_url || "",
       enabled: p.enabled,
       is_default: p.is_default,
+      supports_images: !!p.extra_config?.supports_images,
     });
     setShowAdd(true);
   }
@@ -418,7 +433,13 @@ function ProvidersSection() {
           setForm={setForm}
           isEditing={isEditing}
           isPending={upsertMut.isPending}
-          onSave={() => upsertMut.mutate(form)}
+          onSave={() => {
+            const { supports_images, ...rest } = form;
+            upsertMut.mutate({
+              ...rest,
+              extra_config: rest.provider_name === "ollama" && supports_images ? { supports_images: true } : {},
+            });
+          }}
           onCancel={closeForm}
         />
       ) : (

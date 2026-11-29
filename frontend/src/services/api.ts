@@ -127,6 +127,7 @@ export const upsertProvider = (data: {
   api_key?: string;
   base_url?: string;
   model_name?: string;
+  extra_config?: Record<string, unknown>;
 }) => api.post("/settings/providers", data).then((r) => r.data);
 
 export const deleteProvider = (name: string) =>

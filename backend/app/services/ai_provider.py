@@ -122,27 +122,60 @@ class OpenAIProvider(AIProvider):
 
 
 class OllamaProvider(AIProvider):
-    """Ollama via the OpenAI-compatible /v1 endpoint (>= 0.1.24)."""
+    """Local model server via the OpenAI-compatible /v1 endpoint.
 
-    def __init__(self, base_url: str = "http://localhost:11434", model: str = "llava"):
+    Works with Ollama (>= 0.1.24) and with llama.cpp's llama-server,
+    llama-swap and LM Studio, which speak the same API.
+    """
+
+    def __init__(
+        self,
+        base_url: str = "http://localhost:11434",
+        model: str = "llava",
+        supports_images: Optional[bool] = None,
+    ):
         self.base_url = validate_service_url(base_url, field_name="Ollama URL")
+        # Accept "http://host:8081/v1" as well as "http://host:8081".
+        if self.base_url.endswith("/v1"):
+            self.base_url = self.base_url[:-3]
         self.model = model
+        # None = guess from the model name; True/False = the user said so.
+        self.supports_images = supports_images
 
     @property
     def provider_name(self) -> str:
         return "ollama"
 
     def health_check(self) -> bool:
+        """Ollama's /api/tags, or /v1/models for other OpenAI-compatible
+        local servers (llama.cpp, llama-swap, LM Studio)."""
         try:
             import httpx
-            r = httpx.get(f"{self.base_url}/api/tags", timeout=5)
-            return r.status_code == 200
+            for path in ("/api/tags", "/v1/models"):
+                r = httpx.get(f"{self.base_url}{path}", timeout=5)
+                if r.status_code == 200:
+                    return True
+            return False
         except Exception:
             return False
 
+    # Name fragments of models that accept images.  Matched loosely, so
+    # "qwen2.5vl:7b", "qwen3-vl:8b-instruct" and "llama3.2-vision" all count.
+    _VISION_KEYWORDS = (
+        "llava", "moondream", "bakllava", "minicpm-v", "pixtral",
+        "vision", "gemma3", "gemma-3", "mistral-small3", "granite3.2-vision",
+        "llama4", "internvl", "smolvlm",
+    )
+
     def _is_vision_model(self) -> bool:
-        keywords = ("llava", "moondream", "bakllava", "minicpm", "qwen2-vl", "pixtral")
-        return any(kw in self.model.lower() for kw in keywords)
+        if self.supports_images is not None:
+            return bool(self.supports_images)
+        import re
+        name = self.model.lower()
+        if any(kw in name for kw in self._VISION_KEYWORDS):
+            return True
+        # "-vl", "vl:", "2.5vl", "qwen3-vl" ... but not words like "devlin".
+        return re.search(r"(^|[^a-z])vl([^a-z]|$)|\dvl", name) is not None
 
     def classify_routing(
         self,
@@ -278,6 +311,7 @@ def build_provider(provider_name: str, config: dict) -> AIProvider:
         return OllamaProvider(
             base_url=config.get("base_url", "http://localhost:11434"),
             model=config.get("model_name", "llava"),
+            supports_images=config.get("supports_images"),
         )
     elif provider_name == "openrouter":
         return OpenRouterProvider(
