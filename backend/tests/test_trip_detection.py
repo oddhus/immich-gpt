@@ -262,6 +262,38 @@ def test_multi_country_trip_name():
     assert name == "France, Belgium & Netherlands · July–August 2025"
 
 
+def test_norwegian_fallback_names():
+    no = "Norwegian"
+    places = [{"city": "Sauda", "country": "Norway"}, {"city": "Sand", "country": "Norway"},
+              {"city": "Fitjar", "country": "Norway"}]
+    assert suggest_name("trip", datetime(2026, 10, 1), datetime(2026, 10, 4), places, [], no) \
+        == "Sauda, Sand og Fitjar · oktober 2026"
+    assert suggest_name("event", datetime(2026, 6, 27, 12), datetime(2026, 6, 27, 18), [], [], no) \
+        == "Hjemme · 27. juni 2026"
+    assert suggest_name("event", datetime(2025, 12, 24, 15), datetime(2025, 12, 24, 22), [], [], "norsk") \
+        == "Jul 2025"
+    bday = [{"person_id": "p", "name": "Marie Evjen ", "age": 2, "date": "2026-06-01"}]
+    assert suggest_name("event", datetime(2026, 6, 1, 12), datetime(2026, 6, 1, 18), [], bday, no) \
+        == "Marie Evjens 2-årsdag"
+    assert suggest_name("day_trip", datetime(2026, 6, 1), datetime(2026, 6, 1), [], [], no) \
+        == "Dagstur · juni 2026"
+
+
+def test_english_birthday_name_ignores_stray_spaces():
+    bday = [{"person_id": "p", "name": "Marie Evjen ", "age": 2, "date": "2026-06-01"}]
+    assert suggest_name("event", datetime(2026, 6, 1, 12), datetime(2026, 6, 1, 18), [], bday) \
+        == "Marie Evjen's 2nd birthday"
+
+
+def test_detection_uses_the_name_language():
+    home = _home_life(datetime(2025, 1, 1), 120)
+    trip = []
+    for d in range(4):
+        trip += _burst(datetime(2025, 6, 10 + d, 10), ROME, 6, "Rome", "Italy", 30)
+    result = detect_trips(home + trip, {**NO_EVENTS, "name_language": "Norwegian"})
+    assert result[0].suggested_name == "Rome · juni 2025"
+
+
 def test_pick_samples_spread_and_prefers_photos():
     base = datetime(2025, 1, 1)
     members = [_a(base + timedelta(hours=i)) for i in range(20)]

@@ -424,7 +424,9 @@ def _build_candidate(
         people=people,
         birthdays=birthdays,
         max_distance_km=max_distance_km,
-        suggested_name=suggest_name(kind, start, end, places, birthdays),
+        suggested_name=suggest_name(
+            kind, start, end, places, birthdays, language=str(cfg.get("name_language") or "English"),
+        ),
     )
 
 
@@ -545,18 +547,29 @@ _MONTHS = [
 ]
 
 
-def _period_label(start: datetime, end: datetime) -> str:
+_MONTHS_NO = [
+    "januar", "februar", "mars", "april", "mai", "juni",
+    "juli", "august", "september", "oktober", "november", "desember",
+]
+
+
+def is_norwegian(language: Optional[str]) -> bool:
+    lang = (language or "").strip().lower()
+    return any(w in lang for w in ("norw", "norsk", "bokmål", "bokmal", "nynorsk"))
+
+
+def _period_label(start: datetime, end: datetime, months: List[str] = _MONTHS) -> str:
     if start.year == end.year and start.month == end.month:
-        return f"{_MONTHS[start.month - 1]} {start.year}"
+        return f"{months[start.month - 1]} {start.year}"
     if start.year == end.year:
-        return f"{_MONTHS[start.month - 1]}–{_MONTHS[end.month - 1]} {start.year}"
-    return f"{_MONTHS[start.month - 1]} {start.year}–{_MONTHS[end.month - 1]} {end.year}"
+        return f"{months[start.month - 1]}–{months[end.month - 1]} {start.year}"
+    return f"{months[start.month - 1]} {start.year}–{months[end.month - 1]} {end.year}"
 
 
-def _join_names(names: List[str]) -> str:
+def _join_names(names: List[str], word: str = "&") -> str:
     if len(names) <= 1:
         return "".join(names)
-    return ", ".join(names[:-1]) + " & " + names[-1]
+    return ", ".join(names[:-1]) + f" {word} " + names[-1]
 
 
 def _possessive(name: str) -> str:
@@ -577,9 +590,13 @@ def suggest_name(
     end: datetime,
     places: List[dict],
     birthdays: List[dict],
+    language: str = "English",
 ) -> str:
     """A plain rule-based name; the AI can propose a nicer one later."""
+    if is_norwegian(language):
+        return _suggest_name_no(kind, start, end, places, birthdays)
     period = _period_label(start, end)
+    birthdays = [{**b, "name": str(b["name"]).strip()} for b in birthdays]
 
     if kind == "event":
         if birthdays:
@@ -606,4 +623,39 @@ def suggest_name(
         where = _join_names(distinct_countries[:2])
     else:
         where = "Trip" if kind == "trip" else "Day trip"
+    return f"{where} · {period}"
+
+
+def _suggest_name_no(
+    kind: str, start: datetime, end: datetime, places: List[dict], birthdays: List[dict],
+) -> str:
+    """Norwegian (bokmål) version of ``suggest_name``."""
+    def possessive(name: str) -> str:
+        name = name.strip()
+        return f"{name}'" if name[-1:].lower() in ("s", "x", "z") else f"{name}s"
+
+    period = _period_label(start, end, _MONTHS_NO)
+    if kind == "event":
+        if birthdays:
+            b = birthdays[0]
+            if b["age"] > 0:
+                return f"{possessive(str(b['name']))} {b['age']}-årsdag"
+            return f"{possessive(str(b['name']))} bursdag {start.year}"
+        md = (start.month, start.day)
+        if md in {(12, 24), (12, 25), (12, 26)}:
+            return f"Jul {start.year}"
+        if md in {(12, 31), (1, 1)}:
+            return f"Nyttårsaften {start.year if start.month == 12 else start.year - 1}"
+        return f"Hjemme · {start.day}. {_MONTHS_NO[start.month - 1]} {start.year}"
+
+    countries = list(dict.fromkeys(p["country"] for p in places if p.get("country")))
+    cities = list(dict.fromkeys(p["city"] for p in places if p.get("city")))
+    if len(countries) >= 3:
+        where = _join_names(countries[:3], "og")
+    elif cities:
+        where = _join_names(cities[:3], "og")
+    elif countries:
+        where = _join_names(countries[:2], "og")
+    else:
+        where = "Tur" if kind == "trip" else "Dagstur"
     return f"{where} · {period}"
