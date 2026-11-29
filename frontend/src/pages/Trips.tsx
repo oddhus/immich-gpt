@@ -133,7 +133,8 @@ export default function Trips() {
           Scanned {lastDetect.scanned_assets} photos: found {lastDetect.trips} trip{lastDetect.trips === 1 ? "" : "s"}
           {lastDetect.day_trips ? `, ${lastDetect.day_trips} day trips` : ""}
           {` and ${lastDetect.events} event${lastDetect.events === 1 ? "" : "s"}`}.
-          {lastDetect.albums_with_new_photos > 0 && ` ${lastDetect.new_photos_for_albums} new photos can be added to ${lastDetect.albums_with_new_photos} existing album${lastDetect.albums_with_new_photos === 1 ? "" : "s"} (see Albums created).`}
+          {(lastDetect.ai_names_cleared ?? 0) > 0 && ` ${lastDetect.ai_names_cleared} group${lastDetect.ai_names_cleared === 1 ? "" : "s"} changed enough that${lastDetect.ai_names_cleared === 1 ? "its" : "their"} AI name was cleared (use Name all with AI).`}
+          {lastDetect.albums_with_new_photos > 0 &&` ${lastDetect.new_photos_for_albums} new photos can be added to ${lastDetect.albums_with_new_photos} existing album${lastDetect.albums_with_new_photos === 1 ? "" : "s"} (see Albums created).`}
           {lastDetect.skipped_already_decided > 0 && ` ${lastDetect.skipped_already_decided} already decided earlier were left alone.`}
           {lastDetect.scanned_assets === 0 && " Sync your library from the Dashboard first."}
         </div>

@@ -200,6 +200,57 @@ def test_naming_prompt_says_who_is_in_most_photos_and_each_image():
     assert [p["type"] for p in parts] == ["text", "text", "image_url", "text", "image_url"]
 
 
+def _cand(kind, ids, km=None, cities=()):
+    from app.services.trip_detection import TripCandidate
+    return TripCandidate(
+        kind=kind, start_at=datetime(2026, 11, 5), end_at=datetime(2026, 11, 8),
+        asset_ids=list(ids), sample_asset_ids=[], people=[], birthdays=[],
+        places=[{"city": c, "country": "Norway", "count": 1} for c in cities],
+        max_distance_km=km, suggested_name="x",
+    )
+
+
+def test_far_holiday_keeps_its_ai_name_when_it_grows():
+    from app.services.trip_service import ai_name_outdated
+    old = Trip(places_json=[{"city": "Levanger", "count": 87}])
+    old_ids = {f"a{i}" for i in range(87)}
+    grown = _cand("trip", [f"a{i}" for i in range(351)], km=491, cities=["Levanger"])
+    assert not ai_name_outdated(old, old_ids, grown)
+
+
+def test_far_holiday_ai_name_is_redone_when_the_destination_changes():
+    from app.services.trip_service import ai_name_outdated
+    old = Trip(places_json=[{"city": "Rome", "count": 50}])
+    cand = _cand("trip", [f"a{i}" for i in range(100)], km=2000, cities=["Florence", "Pisa", "Siena"])
+    assert ai_name_outdated(old, {f"a{i}" for i in range(50)}, cand)
+
+
+def test_near_home_event_ai_name_is_redone_after_a_big_change():
+    from app.services.trip_service import ai_name_outdated
+    old = Trip(places_json=[{"city": "Nesttun", "count": 41}])
+    old_ids = {f"a{i}" for i in range(41)}
+    assert ai_name_outdated(old, old_ids, _cand("event", [f"a{i}" for i in range(11, 41)]))   # 30/41
+    assert not ai_name_outdated(old, old_ids, _cand("event", [f"a{i}" for i in range(3, 41)]))  # 38/41
+
+
+def test_detect_clears_outdated_ai_names_but_never_the_users_name(client, db):
+    _seed_library(db)
+    with patch("app.routers.trips._get_user_immich_client", return_value=_no_immich()):
+        client.post("/api/trips/detect")
+        t = db.query(Trip).filter(Trip.user_id == TEST_USER_ID).first()
+        ids = list(t.asset_ids_json)
+        # Pretend the stored group used to be twice as big near home.
+        t.asset_ids_json = ids + [f"gone-{i}" for i in range(len(ids))]
+        t.max_distance_km = 5
+        t.ai_name, t.name = "Old AI name", "My own name"
+        db.commit()
+        with patch("app.services.trip_service.FAR_FROM_HOME_KM", 1e9):
+            out = client.post("/api/trips/detect").json()
+    db.refresh(t)
+    assert out["ai_names_cleared"] == 1
+    assert t.ai_name is None and t.name == "My own name"
+
+
 def test_naming_prompt_gives_the_season_from_the_dates():
     from app.services.trip_service import build_naming_messages, season_label
 

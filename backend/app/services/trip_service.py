@@ -165,7 +165,7 @@ class TripService:
         existing_sets = {t.id: set(t.asset_ids_json or []) for t in existing}
         matched: set = set()
 
-        created = kept = skipped = albums_with_new = new_photos = 0
+        created = kept = skipped = albums_with_new = new_photos = ai_cleared = 0
         for cand in candidates:
             trip = self._best_match(cand, existing, existing_sets, matched)
             if trip is None:
@@ -190,7 +190,11 @@ class TripService:
                 skipped += 1
             else:
                 # suggested / approved / failed without an album: refresh the
-                # grouping but keep the user's name and any AI name.
+                # grouping but keep the user's name. The AI name is kept
+                # unless the group changed enough to need a new one.
+                if trip.ai_name and ai_name_outdated(trip, existing_sets[trip.id], cand):
+                    trip.ai_name = trip.ai_description = trip.ai_is_trip = None
+                    ai_cleared += 1
                 self._refresh(trip, cand)
                 kept += 1
 
@@ -203,6 +207,7 @@ class TripService:
             "scanned_assets": len(assets),
             "suggested": created,
             "kept_suggestions": kept,
+            "ai_names_cleared": ai_cleared,
             "skipped_already_decided": skipped,
             "albums_with_new_photos": albums_with_new,
             "new_photos_for_albums": new_photos,
@@ -476,6 +481,32 @@ def album_description(trip: Trip) -> str:
 
 def display_name(trip: Trip) -> str:
     return trip.name or trip.ai_name or trip.suggested_name or "Trip"
+
+
+# Groups this far from home are holidays: their photos can shift a lot
+# between runs (late uploads, merged halves) and still be the same holiday.
+FAR_FROM_HOME_KM = 100.0
+# Near home, a group that kept less than this share of photos in common
+# (overlap / union) is likely a different occasion, so the AI name is redone.
+NEAR_HOME_MIN_SIMILARITY = 0.8
+
+
+def _main_cities(places: Optional[List[dict]], n: int) -> List[str]:
+    return [p["city"] for p in (places or []) if p.get("city")][:n]
+
+
+def ai_name_outdated(trip: Trip, old_ids: set, cand: TripCandidate) -> bool:
+    """Whether a refreshed group has changed enough that its AI name may be wrong."""
+    new_ids = set(cand.asset_ids)
+    far = cand.kind in ("trip", "day_trip") and (cand.max_distance_km or 0) >= FAR_FROM_HOME_KM
+    if far:
+        # Same holiday unless the main destination is no longer one of the main places.
+        old_main = _main_cities(trip.places_json, 1)
+        return bool(old_main) and old_main[0] not in _main_cities(cand.places, 3)
+    union = old_ids | new_ids
+    if not union:
+        return False
+    return len(old_ids & new_ids) / len(union) < NEAR_HOME_MIN_SIMILARITY
 
 
 _SEASONS = {12: "winter", 1: "winter", 2: "winter", 3: "spring", 4: "spring", 5: "spring",

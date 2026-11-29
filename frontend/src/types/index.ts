@@ -293,6 +293,7 @@ export interface TripDetectResult {
   scanned_assets: number;
   suggested: number;
   kept_suggestions: number;
+  ai_names_cleared?: number;
   skipped_already_decided: number;
   albums_with_new_photos: number;
   new_photos_for_albums: number;
