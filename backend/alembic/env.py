@@ -24,7 +24,9 @@ import app.models.routing_plan  # noqa: F401
 config = context.config
 
 if config.config_file_name is not None:
-    fileConfig(config.config_file_name)
+    # Keep the app's own loggers (uvicorn, app.*) alive: the default would
+    # disable every logger that exists before migrations run at startup.
+    fileConfig(config.config_file_name, disable_existing_loggers=False)
 
 # Use the DATABASE_URL from app settings so migrations always target the right DB.
 # Allow override via ALEMBIC_DATABASE_URL for CI/testing scenarios.

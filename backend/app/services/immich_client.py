@@ -15,6 +15,25 @@ class ImmichError(Exception):
         self.status_code = status_code
 
 
+def _check(r: httpx.Response, what: str, permission: str) -> None:
+    """Turn an unsuccessful Immich response into a readable ImmichError.
+
+    Scoped Immich API keys answer 403 for endpoints they lack permission
+    for, so name the permission instead of failing with a bare HTTP error.
+    """
+    if r.status_code < 400:
+        return
+    if r.status_code == 401:
+        raise ImmichError("Immich rejected the API key (401). Check that it is correct and not revoked.", 401)
+    if r.status_code == 403:
+        raise ImmichError(
+            f"The Immich API key is missing the '{permission}' permission (needed to {what}). "
+            "Edit the key in Immich → Account settings → API keys.",
+            403,
+        )
+    raise ImmichError(f"Immich could not {what} (HTTP {r.status_code}): {r.text[:200]}", r.status_code)
+
+
 class ImmichClient:
     def __init__(self, base_url: Optional[str] = None, api_key: Optional[str] = None):
         raw_base_url = base_url or settings.IMMICH_URL
@@ -75,7 +94,7 @@ class ImmichClient:
     def get_asset_count(self) -> int:
         with self._client_context() as client:
             r = client.get("/api/assets/statistics")
-            r.raise_for_status()
+            _check(r, "count your photos", "asset.statistics")
             data = r.json()
             return data.get("total", 0)
 
@@ -197,7 +216,7 @@ class ImmichClient:
     def list_albums(self) -> List[Dict[str, Any]]:
         with self._client_context() as client:
             r = client.get("/api/albums")
-            r.raise_for_status()
+            _check(r, "list albums", "album.read")
             return r.json()
 
     def add_asset_to_album(self, album_id: str, asset_ids: List[str]) -> Dict[str, Any]:

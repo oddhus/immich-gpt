@@ -133,3 +133,36 @@ def test_is_external_library_asset_detection():
     assert client.is_external_library_asset(external_asset) is True
     assert client.is_external_library_asset(internal_asset) is False
     assert client.is_external_library_asset(no_lib_asset) is False
+
+
+# --- readable errors for scoped API keys -----------------------------------
+
+import httpx as _httpx
+import pytest as _pytest
+from app.services.immich_client import ImmichClient as _Client, ImmichError as _Err
+
+
+def _client_with(status, monkeypatch_target=None):
+    def handler(request):
+        return _httpx.Response(status, json={"message": "nope"})
+    c = _Client("https://immich.example.com", "k")
+    c._shared_client = _httpx.Client(base_url=c.base_url, transport=_httpx.MockTransport(handler))
+    return c
+
+
+@_pytest.mark.parametrize("status,needle", [
+    (403, "asset.statistics"),
+    (401, "rejected the API key"),
+    (500, "HTTP 500"),
+])
+def test_asset_count_errors_are_readable(status, needle):
+    with _pytest.raises(_Err) as e:
+        _client_with(status).get_asset_count()
+    assert needle in str(e.value)
+    assert e.value.status_code == status
+
+
+def test_list_albums_names_missing_permission():
+    with _pytest.raises(_Err) as e:
+        _client_with(403).list_albums()
+    assert "album.read" in str(e.value)
