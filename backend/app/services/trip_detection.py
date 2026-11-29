@@ -695,6 +695,9 @@ NEAREST_GPS_WITHIN = timedelta(hours=12)
 # Photos without GPS this close before/after a trip join it when the same
 # camera's nearest GPS photo is on the trip (packing, the drive, arriving home).
 TRIP_EDGE = timedelta(hours=6)
+# A camera session (photos less than this apart) is never cut in two: photos
+# just past TRIP_EDGE still join when the session runs on into the trip.
+SESSION_GAP = timedelta(hours=2)
 
 
 def _assign_no_gps(
@@ -717,6 +720,7 @@ def _assign_no_gps(
         {p.get("id") for a in g.points for p in (a.people or []) if p.get("id")} for g in groups
     ]
 
+    near_miss: Dict[int, List[DetectAsset]] = defaultdict(list)
     for a in no_gps:
         pts = by_device.get(a.device)
         nearest = None
@@ -736,11 +740,16 @@ def _assign_no_gps(
                 g = groups[gi]
                 if g.start - TRIP_EDGE <= a.taken_at <= g.end + TRIP_EDGE:
                     out[gi].append(a)
+                else:
+                    near_miss[gi].append(a)
             elif away[nearest.id]:
                 away_elsewhere.add(a.id)
             continue
 
-        in_span = [i for i, g in enumerate(groups) if g.start <= a.taken_at <= g.end]
+        # A camera that never records GPS gets the same margin as a phone
+        # (the hours before the first and after the last GPS photo).
+        edge = TRIP_EDGE if not pts else timedelta(0)
+        in_span = [i for i, g in enumerate(groups) if g.start - edge <= a.taken_at <= g.end + edge]
         if not in_span:
             continue
         if pts and a.device is not None:
@@ -752,6 +761,26 @@ def _assign_no_gps(
             mine = {p.get("id") for p in (a.people or []) if p.get("id")}
             in_span.sort(key=lambda i: (-len(mine & people_of[i]), -len(groups[i].points)))
         out[in_span[0]].append(a)
+
+    # Grow each trip by its camera sessions that started or ended past the edge.
+    for gi, misses in near_miss.items():
+        members = groups[gi].points + out[gi]
+        for dev in {a.device for a in misses}:
+            mine = sorted(m.taken_at for m in members if m.device == dev)
+            if not mine:
+                continue
+            lo, hi = mine[0], mine[-1]
+            cands = sorted((a for a in misses if a.device == dev), key=lambda a: a.taken_at)
+            for a in reversed([a for a in cands if a.taken_at < lo]):
+                if lo - a.taken_at > SESSION_GAP:
+                    break
+                out[gi].append(a)
+                lo = a.taken_at
+            for a in (a for a in cands if a.taken_at > hi):
+                if a.taken_at - hi > SESSION_GAP:
+                    break
+                out[gi].append(a)
+                hi = a.taken_at
     return out, away_elsewhere
 
 
@@ -778,6 +807,17 @@ ROUTINE_WEEKDAY_SHARE = 0.85
 ROUTINE_SINGLE_DAY_SHARE = 0.8
 # Commutes and errands are close to home; a family place 90 km away isn't.
 ROUTINE_MAX_KM = 60.0
+# A place visited only on weekdays, month after month, is work or school even
+# when the visits fall on back-to-back days.
+STEADY_WEEKDAY_SHARE = 0.97
+STEADY_MIN_DAYS = 10
+STEADY_MIN_MONTHS = 3
+
+
+def _near_routine(p: DetectAsset, routine: set) -> bool:
+    """In a routine cell or right next to one (a place straddles cell borders)."""
+    cy, cx = _cell(p.latitude, p.longitude)
+    return any((cy + dy, cx + dx) in routine for dy in (-1, 0, 1) for dx in (-1, 0, 1))
 
 
 def find_routine_cells(points: Sequence[DetectAsset], homes: Sequence[HomePlace] = ()) -> set:
@@ -797,7 +837,11 @@ def find_routine_cells(points: Sequence[DetectAsset], homes: Sequence[HomePlace]
         single = sum(
             1 for d in ds if d - timedelta(days=1) not in ds and d + timedelta(days=1) not in ds
         ) / len(ds)
-        if weekdays >= ROUTINE_WEEKDAY_SHARE and single >= ROUTINE_SINGLE_DAY_SHARE:
+        steady = (
+            weekdays >= STEADY_WEEKDAY_SHARE and len(ds) >= STEADY_MIN_DAYS
+            and len({(d.year, d.month) for d in ds}) >= STEADY_MIN_MONTHS
+        )
+        if steady or (weekdays >= ROUTINE_WEEKDAY_SHARE and single >= ROUTINE_SINGLE_DAY_SHARE):
             routine.add(c)
     return routine
 
@@ -880,9 +924,11 @@ def detect_trips(
         nights = (end.date() - start.date()).days
         moments = count_moments(members)
 
-        if routine and nights <= 1:
-            in_routine = sum(1 for p in seg if _cell(p.latitude, p.longitude) in routine)
-            if in_routine >= 0.8 * len(seg):
+        if routine:
+            in_routine = sum(1 for p in seg if _near_routine(p, routine))
+            # Separate weekday visits joined across quiet days are still
+            # routine, so a longer group counts when every photo is there.
+            if in_routine >= 0.8 * len(seg) and (nights <= 1 or in_routine == len(seg)):
                 info.dropped_routine += 1
                 continue
 

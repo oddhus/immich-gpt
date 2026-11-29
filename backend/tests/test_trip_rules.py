@@ -167,6 +167,56 @@ def test_weekday_visits_to_the_same_place_count_as_routine():
     assert len(detect_trips(home + office, {**settings, "detect_routine_places": False})) == 12
 
 
+def test_weekday_visits_joined_over_quiet_days_are_still_routine():
+    home = _life(OSLO, datetime(2025, 1, 1), 200)
+    office, weeks = [], []
+    day = datetime(2025, 2, 3, 9)        # a Monday
+    for week in range(6):
+        for wd in (0, 2):                # Mondays and Wednesdays, nothing at home in between
+            start = day + timedelta(weeks=week, days=wd)
+            office += [_a(start + timedelta(minutes=10 * i), OFFICE, "Drammen", "Norway") for i in range(30)]
+        weeks.append(office[-60:])
+    home = _away(home, *weeks)
+    settings = {**NO_EVENTS, "away_distance_km": 10}
+    assert detect_trips(home + office, settings) == []
+    assert len(detect_trips(home + office, {**settings, "detect_routine_places": False})) == 6
+
+
+def test_a_camera_session_is_not_cut_at_the_trip_edge():
+    home = _life(OSLO, datetime(2025, 1, 1), 60)
+    shoot = [_a(datetime(2025, 1, 20, 3) + timedelta(minutes=30 * i), device="cam") for i in range(18)]
+    tagged = _a(datetime(2025, 1, 20, 12, 15), ROME, "Rome", "Italy", device="cam")
+    settings = {**NO_EVENTS, "include_day_trips": True, "day_trip_min_assets": 5}
+    trips = detect_trips(_away(home, shoot) + shoot + [tagged], settings)
+    assert len(trips) == 1
+    assert len(trips[0].asset_ids) == 19
+
+
+def test_a_workplace_visited_on_back_to_back_weekdays_is_routine():
+    home = _life(OSLO, datetime(2025, 1, 1), 200)
+    office, days = [], []
+    day = datetime(2025, 1, 6, 9)        # a Monday
+    for week in range(0, 16, 3):         # Mon+Tue every third week, Jan–Apr
+        for wd in (0, 1):
+            start = day + timedelta(weeks=week, days=wd)
+            visit = [_a(start + timedelta(minutes=10 * i), OFFICE, "Drammen", "Norway") for i in range(30)]
+            office += visit
+            days.append(visit)
+    settings = {**NO_EVENTS, "include_day_trips": True, "day_trip_min_assets": 20, "away_distance_km": 10}
+    assert detect_trips(_away(home, *days) + office, settings) == []
+
+
+def test_a_camera_without_gps_joins_the_hours_around_a_trip_day():
+    home = _life(OSLO, datetime(2025, 1, 1), 60)
+    phone = [_a(datetime(2025, 1, 20, 12) + timedelta(minutes=10 * i), ROME, "Rome", "Italy", device="phone")
+             for i in range(10)]
+    friend = [_a(datetime(2025, 1, 20, 8) + timedelta(minutes=20 * i), device="friend-cam") for i in range(30)]
+    settings = {**NO_EVENTS, "include_day_trips": True, "day_trip_min_assets": 5}
+    trips = detect_trips(_away(home, friend) + phone + friend, settings)
+    assert len(trips) == 1
+    assert len(trips[0].asset_ids) == 40
+
+
 # -- several cameras -----------------------------------------------------------
 
 def test_two_phones_on_different_trips_at_the_same_time_stay_apart():
