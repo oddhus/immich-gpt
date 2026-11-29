@@ -12,7 +12,8 @@ import json
 import logging
 import uuid
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, List, Optional
+from collections import Counter
+from typing import Any, Dict, List, Optional, Sequence
 
 from sqlalchemy import or_
 from sqlalchemy.orm import Session
@@ -275,6 +276,7 @@ class TripService:
             )
         }
         images: List[str] = []
+        image_people: List[List[str]] = []
         if image_service is not None:
             for aid in (trip.sample_asset_ids_json or [])[:max_images]:
                 asset = assets_by_id.get(aid)
@@ -284,8 +286,15 @@ class TripService:
                     images.append(image_service.prepare_for_provider(asset.immich_id)["data_url"])
                 except Exception:
                     logger.info("Skipping sample %s for trip naming", aid, exc_info=True)
+                    continue
+                image_people.append([
+                    p["name"] for p in (asset.people_json or [])
+                    if isinstance(p, dict) and p.get("name")
+                ])
 
-        messages = build_naming_messages(trip, images, str(settings.get("name_language") or "English"))
+        messages = build_naming_messages(
+            trip, images, str(settings.get("name_language") or "English"), image_people,
+        )
         raw = provider.classify_routing(messages, None)
         name = str(raw.get("name") or "").strip()[:80]
         if not name:
@@ -467,7 +476,21 @@ def display_name(trip: Trip) -> str:
     return trip.name or trip.ai_name or trip.suggested_name or "Trip"
 
 
-def build_naming_messages(trip: Trip, images: List[str], language: str) -> List[Dict[str, Any]]:
+def short_names(names: Sequence[str]) -> Dict[str, str]:
+    """Map full names to first names, keeping the full name when two people share one."""
+    firsts = Counter(n.split()[0] for n in names if n.split())
+    return {
+        n: (n.split()[0] if n.split() and firsts[n.split()[0]] == 1 else n)
+        for n in names
+    }
+
+
+def build_naming_messages(
+    trip: Trip,
+    images: List[str],
+    language: str,
+    image_people: Optional[List[List[str]]] = None,
+) -> List[Dict[str, Any]]:
     def fmt(dt: Optional[datetime]) -> str:
         return dt.strftime("%Y-%m-%d (%A)") if dt else "unknown"
 
@@ -475,9 +498,29 @@ def build_naming_messages(trip: Trip, images: List[str], language: str) -> List[
         "/".join(x for x in (p.get("city"), p.get("country")) if x) + f" ({p.get('count')})"
         for p in (trip.places_json or [])
     ) or "unknown"
-    people = ", ".join(p["name"] for p in (trip.people_json or [])) or "nobody recognised"
+
+    people_rows = sorted(
+        (p for p in (trip.people_json or []) if p.get("name")),
+        key=lambda p: -(p.get("count") or 0),
+    )
+    all_names = [p["name"] for p in people_rows]
+    for names in image_people or []:
+        all_names.extend(n for n in names if n not in all_names)
+    for b in trip.birthdays_json or []:
+        if b.get("name") and b["name"] not in all_names:
+            all_names.append(b["name"])
+    short = short_names(all_names)
+
+    total = trip.asset_count or 0
+    people = ", ".join(
+        f"{short[p['name']]} (in {p.get('count') or 0} of {total} photos)" for p in people_rows
+    ) or "nobody recognised"
+    main = ""
+    if people_rows and total and (people_rows[0].get("count") or 0) >= total / 2:
+        main = f"Main person: {short[people_rows[0]['name']]} (appears in most photos)\n"
     birthdays = "; ".join(
-        f"{b['name']} turns {b['age']} on {b['date']}" for b in (trip.birthdays_json or [])
+        f"{short.get(b['name'], b['name'])} turns {b['age']} on {b['date']}"
+        for b in (trip.birthdays_json or [])
     ) or "none"
     kind = {
         "trip": "a trip away from home (overnight)",
@@ -490,6 +533,9 @@ def build_naming_messages(trip: Trip, images: List[str], language: str) -> List[
         "Given details about a group of photos and a few sample images, "
         "propose a short, warm, specific album name the family would recognise. "
         "Use place names and occasions when they are clear; never invent facts. "
+        "People are identified by face recognition, which is more reliable than guessing "
+        "from how someone looks: the person in most photos is the main subject, and each "
+        "sample image says who was recognised in it. Refer to people by the names given. "
         f"Write the name and description in {language}. "
         'Return ONLY JSON: {"name": string (max 60 characters), '
         '"description": string (1-2 sentences), '
@@ -503,12 +549,17 @@ def build_naming_messages(trip: Trip, images: List[str], language: str) -> List[
         f"Places (photo counts): {places}\n"
         f"Max distance from home: {trip.max_distance_km or 'n/a'} km\n"
         f"People recognised: {people}\n"
+        f"{main}"
         f"Birthdays during this period: {birthdays}\n"
         f"Current working name: {trip.suggested_name}\n"
         f"{len(images)} sample image(s) attached. Return JSON only."
     )
     content: List[Dict[str, Any]] = [{"type": "text", "text": text}]
-    for url in images:
+    labels = image_people if image_people and len(image_people) == len(images) else None
+    for i, url in enumerate(images):
+        if labels is not None:
+            who = ", ".join(short.get(n, n) for n in labels[i]) or "nobody recognised"
+            content.append({"type": "text", "text": f"Image {i + 1}: {who}"})
         content.append({"type": "image_url", "image_url": {"url": url, "detail": "low"}})
     return [
         {"role": "system", "content": system},

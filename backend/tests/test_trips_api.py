@@ -175,6 +175,39 @@ def test_ai_name_suggestion(client, db):
     assert sum(1 for p in user_parts if p["type"] == "image_url") == images.prepare_for_provider.call_count
 
 
+def test_naming_prompt_says_who_is_in_most_photos_and_each_image():
+    from app.services.trip_service import build_naming_messages
+
+    trip = Trip(
+        id="t", user_id=TEST_USER_ID, kind="event", status="suggested", asset_count=63,
+        people_json=[
+            {"id": "m", "name": "Maia", "count": 15},
+            {"id": "a", "name": "Anna Huseby", "count": 63},
+        ],
+        birthdays_json=[], places_json=[],
+    )
+    messages = build_naming_messages(
+        trip, ["data:a", "data:b"], "Norwegian", [["Anna Huseby"], ["Maia", "Anna Huseby"]],
+    )
+    parts = messages[1]["content"]
+    text = parts[0]["text"]
+    assert "Anna (in 63 of 63 photos), Maia (in 15 of 63 photos)" in text
+    assert "Main person: Anna" in text
+    assert "Huseby" not in text
+    assert [p.get("text") for p in parts[1:] if p["type"] == "text"] == [
+        "Image 1: Anna", "Image 2: Maia, Anna",
+    ]
+    assert [p["type"] for p in parts] == ["text", "text", "image_url", "text", "image_url"]
+
+
+def test_naming_prompt_keeps_full_names_when_first_names_clash():
+    from app.services.trip_service import short_names
+
+    assert short_names(["Anna Huseby", "Anna Berg", "Ola"]) == {
+        "Anna Huseby": "Anna Huseby", "Anna Berg": "Anna Berg", "Ola": "Ola",
+    }
+
+
 def test_ai_name_without_provider_is_400(client, db):
     _seed_library(db)
     with patch("app.routers.trips._get_user_immich_client", return_value=_no_immich()):
