@@ -624,8 +624,8 @@ def short_names(names: Sequence[str]) -> Dict[str, str]:
     }
 
 
-NAME_EXAMPLES_EN = "'Sauda, Easter 2024', 'Anna turns 5', 'Copenhagen, June 2023', 'Christmas in Levanger 2025', 'Ulriken hike, May 2024'"
-NAME_EXAMPLES_NO = "'Sauda, påsken 2024', 'Anna 5 år', 'København, juni 2023', 'Jul i Levanger 2025', 'Tur til Ulriken, mai 2024'"
+NAME_EXAMPLES_EN = "'Sauda, Easter 2024', 'Anna turns 5', 'Copenhagen, June 2023', 'Christmas in Levanger 2025', 'Ulriken hike, May 2024', 'Picnic in the park, June 2008', 'Baking at home, March 2021'"
+NAME_EXAMPLES_NO = "'Sauda, påsken 2024', 'Anna 5 år', 'København, juni 2023', 'Jul i Levanger 2025', 'Tur til Ulriken, mai 2024', 'Piknik i parken, juni 2008', 'Baking hjemme, mars 2021'"
 
 
 def build_naming_messages(
@@ -678,6 +678,10 @@ def build_naming_messages(
         "day_trip": "a day trip away from home",
         "event": "an event at or near home (a burst of photos within a few hours)",
     }.get(trip.kind, trip.kind)
+    if trip.kind == "event" and places == "unknown":
+        # No GPS: "near home" is only a guess, so don't let the AI say "home".
+        kind = ("an event (a burst of photos within a few hours); where is unknown (no GPS), "
+                "so don't name a place, not even home")
 
     examples = NAME_EXAMPLES_NO if is_norwegian(language) else NAME_EXAMPLES_EN
     system = (
@@ -688,11 +692,17 @@ def build_naming_messages(
         "No adjectives, no feelings and no marketing language "
         "(not 'cosy', 'magical', 'wonderful', 'unforgettable', 'adventure', 'memories'). "
         f"Good names look like: {examples}. "
+        "For an event at home, name what happened (the occasion or activity, e.g. a party, "
+        "baking, a walk in the park, a hospital visit) plus the date; use just 'home' and a date "
+        "only when nothing in the photos says what the occasion was. "
         "The description is one short factual sentence (two at most) about the whole group: "
         "where, who and the main activity (e.g. hiking, swimming, a birthday party). "
         "Summarise; do not describe individual pictures, and add no adjectives about mood or weather. "
         "Use simple everyday words. "
         "Use place names and occasions when they are clear; never invent facts. "
+        "Place names (towns, countries, 'the cabin') come only from the details given, never "
+        "from guessing what the pictures show; with no place given, name the activity or "
+        "occasion instead. "
         "People are identified by face recognition, which is more reliable than guessing "
         "from how someone looks. Whoever appears most often is usually central, though not "
         "always the occasion (a parent can be in every photo of a child's party). Each "
