@@ -38,6 +38,7 @@ class Trip(Base):
     people_json = Column(JSON, nullable=True)     # [{"id", "name", "count"}]
     birthdays_json = Column(JSON, nullable=True)  # [{"person_id", "name", "age", "date"}]
     max_distance_km = Column(Float, nullable=True)
+    legs_json = Column(JSON, nullable=True)       # [{"place", "country", "start", "end", "nights"}]
 
     suggested_name = Column(String, nullable=True)  # rule-based fallback name
     ai_name = Column(String, nullable=True)

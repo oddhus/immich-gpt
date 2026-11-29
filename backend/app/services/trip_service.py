@@ -11,7 +11,7 @@ from __future__ import annotations
 import json
 import logging
 import uuid
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from collections import Counter
 from typing import Any, Dict, List, Optional, Sequence
 
@@ -24,6 +24,7 @@ from ..models.audit_log import AuditLog
 from ..models.trip import Trip
 from .trip_detection import (
     DetectAsset,
+    DetectionInfo,
     TripCandidate,
     detect_trips,
     device_key,
@@ -159,33 +160,37 @@ class TripService:
             .all()
         )
         assets = [d for d in (to_detect_asset(a, birthdays) for a in rows) if d]
-        candidates = detect_trips(assets, settings)
+        info = DetectionInfo()
+        candidates = detect_trips(assets, settings, info=info)
 
         existing = self.db.query(Trip).filter(Trip.user_id == self.user_id).all()
         existing_sets = {t.id: set(t.asset_ids_json or []) for t in existing}
         matched: set = set()
+        pending_for: Dict[str, List[str]] = {}
 
         created = kept = skipped = albums_with_new = new_photos = ai_cleared = 0
         for cand in candidates:
             trip = self._best_match(cand, existing, existing_sets, matched)
             if trip is None:
-                self.db.add(self._to_row(cand))
-                created += 1
+                inside = self._decided_container(cand, existing, existing_sets)
+                if inside is not None and inside.immich_album_id:
+                    # Part of a group that already has an album (e.g. it was
+                    # split): offer its new photos there instead of a duplicate.
+                    pending_for.setdefault(inside.id, []).extend(cand.asset_ids)
+                    skipped += 1
+                elif inside is not None:
+                    skipped += 1   # inside a rejected group: stays rejected
+                else:
+                    self.db.add(self._to_row(cand))
+                    created += 1
                 continue
             matched.add(trip.id)
             if trip.status == "rejected":
                 skipped += 1
             elif trip.immich_album_id:
-                # Already an album: offer photos that are not in it yet.
                 trip.shared_asset_ids_json = _merge_ids(trip.shared_asset_ids_json, cand.shared_asset_ids)
                 offered = list(cand.asset_ids) + (list(trip.shared_asset_ids_json or []) if trip.include_shared else [])
-                extra = [aid for aid in dict.fromkeys(offered) if aid not in existing_sets[trip.id]]
-                trip.pending_asset_ids_json = extra or None
-                if extra:
-                    albums_with_new += 1
-                    new_photos += len(extra)
-                else:
-                    skipped += 1
+                pending_for.setdefault(trip.id, []).extend(offered)
             elif trip.status == "applying":
                 skipped += 1
             else:
@@ -197,6 +202,20 @@ class TripService:
                     ai_cleared += 1
                 self._refresh(trip, cand)
                 kept += 1
+
+        # Albums: offer every photo found for them that isn't in the album yet,
+        # gathered across all the groups that point at them.
+        for t in existing:
+            if not t.immich_album_id or t.status == "rejected":
+                continue
+            if t.id in pending_for:
+                extra = [aid for aid in dict.fromkeys(pending_for[t.id]) if aid not in existing_sets[t.id]]
+                t.pending_asset_ids_json = extra or None
+                if extra:
+                    albums_with_new += 1
+                    new_photos += len(extra)
+                elif t.id in matched:
+                    skipped += 1
 
         # Suggestions that no longer match any group are dropped.
         for t in existing:
@@ -214,6 +233,18 @@ class TripService:
             "trips": sum(1 for c in candidates if c.kind == "trip"),
             "day_trips": sum(1 for c in candidates if c.kind == "day_trip"),
             "events": sum(1 for c in candidates if c.kind == "event"),
+            "routine_skipped": info.dropped_routine,
+            "home_periods": [
+                {
+                    "from": h.valid_from.isoformat() if h.valid_from else None,
+                    "to": h.valid_to.isoformat() if h.valid_to else None,
+                    "latitude": round(h.latitude, 4),
+                    "longitude": round(h.longitude, 4),
+                    "auto": h.auto,
+                    "name": h.name if not h.auto else _place_name_near(rows, h.latitude, h.longitude),
+                }
+                for h in sorted(info.homes, key=lambda h: (h.valid_from or date.min))
+            ],
         }
 
     @staticmethod
@@ -223,17 +254,41 @@ class TripService:
         existing_sets: Dict[str, set],
         matched: set,
     ) -> Optional[Trip]:
-        """The existing trip sharing most photos with *cand* (≥ half of the smaller group)."""
+        """The existing trip that is the same group as *cand*.
+
+        Suggestions follow their group loosely (≥ half of the smaller group
+        shared), so names survive a group growing or shrinking. Decided
+        groups (rejected, or with an album) must make up at least half of
+        *cand* too: a small rejected group inside a new, bigger holiday must
+        not hide that holiday.
+        """
         ids = set(cand.asset_ids)
         best, best_overlap = None, 0
         for t in existing:
             if t.id in matched:
                 continue
             s = existing_sets[t.id]
+            if not s:
+                continue
             overlap = len(ids & s)
-            if s and overlap >= 0.5 * min(len(ids), len(s)) and overlap > best_overlap:
+            decided = t.status == "rejected" or bool(t.immich_album_id)
+            need = 0.5 * (max(len(ids), len(s)) if decided else min(len(ids), len(s)))
+            if overlap >= need and overlap > best_overlap:
                 best, best_overlap = t, overlap
         return best
+
+    @staticmethod
+    def _decided_container(
+        cand: TripCandidate, existing: List[Trip], existing_sets: Dict[str, set],
+    ) -> Optional[Trip]:
+        """A rejected group or album that already holds most of *cand*'s photos."""
+        ids = set(cand.asset_ids)
+        for t in existing:
+            if t.status != "rejected" and not t.immich_album_id:
+                continue
+            if ids and len(ids & existing_sets[t.id]) >= 0.7 * len(ids):
+                return t
+        return None
 
     @staticmethod
     def _refresh(trip: Trip, cand: TripCandidate) -> None:
@@ -250,6 +305,7 @@ class TripService:
         trip.suggested_name = cand.suggested_name
         trip.shared_asset_ids_json = cand.shared_asset_ids or None
         trip.face_matched_asset_ids_json = cand.face_matched_asset_ids or None
+        trip.legs_json = cand.legs or None
 
     def _to_row(self, cand: TripCandidate) -> Trip:
         return Trip(
@@ -270,22 +326,24 @@ class TripService:
             birthdays_json=cand.birthdays,
             max_distance_km=cand.max_distance_km,
             suggested_name=cand.suggested_name,
+            legs_json=cand.legs or None,
         )
 
     # -- AI naming ---------------------------------------------------------
 
     def suggest_name_with_ai(self, trip: Trip, provider, image_service=None, max_images: int = 6) -> Trip:
         settings = get_trip_settings(self.db, self.user_id)
+        sample_ids = spread(trip.sample_asset_ids_json or [], max_images)
         assets_by_id = {
             a.id: a for a in self.db.query(Asset).filter(
                 Asset.user_id == self.user_id,
-                Asset.id.in_((trip.sample_asset_ids_json or [])[:max_images]),
+                Asset.id.in_(sample_ids),
             )
         }
         images: List[str] = []
         image_people: List[List[str]] = []
         if image_service is not None:
-            for aid in (trip.sample_asset_ids_json or [])[:max_images]:
+            for aid in sample_ids:
                 asset = assets_by_id.get(aid)
                 if not asset:
                     continue
@@ -495,18 +553,50 @@ def _main_cities(places: Optional[List[dict]], n: int) -> List[str]:
     return [p["city"] for p in (places or []) if p.get("city")][:n]
 
 
+def _main_countries(places: Optional[List[dict]], n: int) -> List[str]:
+    return [p["country"] for p in (places or []) if p.get("country")][:n]
+
+
 def ai_name_outdated(trip: Trip, old_ids: set, cand: TripCandidate) -> bool:
     """Whether a refreshed group has changed enough that its AI name may be wrong."""
     new_ids = set(cand.asset_ids)
+    if trip.kind and trip.kind != cand.kind:
+        return True   # e.g. an event became a trip
     far = cand.kind in ("trip", "day_trip") and (cand.max_distance_km or 0) >= FAR_FROM_HOME_KM
     if far:
         # Same holiday unless the main destination is no longer one of the main places.
         old_main = _main_cities(trip.places_json, 1)
-        return bool(old_main) and old_main[0] not in _main_cities(cand.places, 3)
+        if old_main:
+            return old_main[0] not in _main_cities(cand.places, 3)
+        old_country = _main_countries(trip.places_json, 1)
+        return bool(old_country) and old_country[0] not in _main_countries(cand.places, 3)
     union = old_ids | new_ids
     if not union:
         return False
     return len(old_ids & new_ids) / len(union) < NEAR_HOME_MIN_SIMILARITY
+
+
+def spread(items: Sequence[str], n: int) -> List[str]:
+    """n items evenly spread over the list (first and last included)."""
+    items = list(items)
+    if len(items) <= n:
+        return items
+    step = (len(items) - 1) / (n - 1)
+    return [items[round(i * step)] for i in range(n)]
+
+
+def _place_name_near(rows: Sequence[Asset], lat: float, lon: float, km: float = 3.0) -> Optional[str]:
+    """The most common city name of synced photos near a point."""
+    from .trip_detection import haversine_km
+    names: Counter = Counter()
+    for a in rows:
+        if a.latitude is None or a.longitude is None or not a.city:
+            continue
+        if abs(a.latitude - lat) > 0.05 or abs(a.longitude - lon) > 0.1:
+            continue
+        if haversine_km(a.latitude, a.longitude, lat, lon) <= km:
+            names[a.city] += 1
+    return names.most_common(1)[0][0] if names else None
 
 
 _SEASONS = {12: "winter", 1: "winter", 2: "winter", 3: "spring", 4: "spring", 5: "spring",
@@ -544,8 +634,16 @@ def build_naming_messages(
 
     places = ", ".join(
         "/".join(x for x in (p.get("city"), p.get("country")) if x) + f" ({p.get('count')})"
-        for p in (trip.places_json or [])
+        for p in (trip.places_json or []) if not p.get("known")
     ) or "unknown"
+    known = next((p["city"] for p in (trip.places_json or []) if p.get("known")), None)
+    extra = f"Known place: {known} (the family's cabin / second home)\n" if known else ""
+    legs = getattr(trip, "legs_json", None) or []
+    if legs:
+        extra += "Route: " + " -> ".join(
+            f"{l.get('place') or '?'} ({l.get('nights', 0)} night{'' if l.get('nights') == 1 else 's'})"
+            for l in legs
+        ) + "\n"
 
     people_rows = sorted(
         (p for p in (trip.people_json or []) if p.get("name")),
@@ -565,7 +663,7 @@ def build_naming_messages(
     ) or "nobody recognised"
     main = ""
     if people_rows and total and (people_rows[0].get("count") or 0) >= total / 2:
-        main = f"Main person: {short[people_rows[0]['name']]} (appears in most photos)\n"
+        main = f"Appears most often: {short[people_rows[0]['name']]}\n"
     birthdays = "; ".join(
         f"{short.get(b['name'], b['name'])} turns {b['age']} on {b['date']}"
         for b in (trip.birthdays_json or [])
@@ -582,7 +680,8 @@ def build_naming_messages(
         "propose a short, warm, specific album name the family would recognise. "
         "Use place names and occasions when they are clear; never invent facts. "
         "People are identified by face recognition, which is more reliable than guessing "
-        "from how someone looks: the person in most photos is the main subject, and each "
+        "from how someone looks. Whoever appears most often is usually central, though not "
+        "always the occasion (a parent can be in every photo of a child's party). Each "
         "sample image says who was recognised in it. Refer to people by the names given. "
         "Take the season and month from the dates given (Northern Hemisphere), never from "
         "how the pictures look: do not call November summer because the sun is out. "
@@ -598,6 +697,7 @@ def build_naming_messages(
         f"Season: {season_label(trip.start_at, trip.end_at)}\n"
         f"Photos: {trip.asset_count}\n"
         f"Places (photo counts): {places}\n"
+        f"{extra}"
         f"Max distance from home: {trip.max_distance_km or 'n/a'} km\n"
         f"People recognised: {people}\n"
         f"{main}"

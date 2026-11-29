@@ -53,7 +53,7 @@ const settings = {
   home_locations: [], auto_home: true, away_distance_km: 50, max_gap_days: 2,
   min_assets: 15, min_nights: 1, include_day_trips: false, day_trip_min_assets: 25,
   detect_home_events: true, event_gap_hours: 3, event_min_assets: 25,
-  birthday_window_days: 3, name_language: "English",
+  birthday_window_days: 3, name_language: "English", detect_routine_places: true,
 };
 
 function renderPage() {
@@ -140,7 +140,7 @@ describe("Trips page", () => {
     fireEvent.click(screen.getByRole("button", { name: /Save settings/ }));
     await waitFor(() => expect(mocks.saveTripSettings).toHaveBeenCalled());
     const saved = mocks.saveTripSettings.mock.calls[0][0];
-    expect(saved.home_locations).toEqual([{ name: "Home", latitude: 61.1, longitude: 0, radius_km: null }]);
+    expect(saved.home_locations).toEqual([{ name: "Home", latitude: 61.1, longitude: 0, radius_km: null, kind: "home", valid_from: null, valid_to: null }]);
   });
 });
 
@@ -166,5 +166,44 @@ describe("Trips page: shared chat-app photos", () => {
     expect(screen.getByText("+23 more")).toBeInTheDocument();
     fireEvent.click(screen.getByLabelText("Include in album"));
     await waitFor(() => expect(mocks.updateTrip).toHaveBeenCalledWith("t1", { include_shared: true }));
+  });
+});
+
+describe("Trips page: routes and homes", () => {
+  it("shows the route of a multi-stop trip", async () => {
+    mocks.listTrips.mockResolvedValue([{ ...trip, legs: [
+      { place: "Madrid", country: "Spain", start: "2025-05-01T10:00:00", end: "2025-05-04T10:00:00", nights: 3 },
+      { place: "Lisbon", country: "Portugal", start: "2025-05-04T20:00:00", end: "2025-05-08T10:00:00", nights: 4 },
+    ] }]);
+    renderPage();
+    expect(await screen.findByText("Route: Madrid (3) → Lisbon (4)")).toBeInTheDocument();
+  });
+
+  it("reports where home was over the years", async () => {
+    mocks.detectTrips.mockResolvedValue({
+      scanned_assets: 10, suggested: 0, kept_suggestions: 0, skipped_already_decided: 0,
+      albums_with_new_photos: 0, new_photos_for_albums: 0, trips: 0, day_trips: 0, events: 0,
+      routine_skipped: 4,
+      home_periods: [
+        { from: null, to: "2022-06-30", latitude: 60.39, longitude: 5.32, auto: true, name: "Bergen" },
+        { from: "2022-07-01", to: null, latitude: 60.31, longitude: 5.35, auto: true, name: "Nesttun" },
+      ],
+    });
+    renderPage();
+    fireEvent.click(await screen.findByRole("button", { name: /Find trips/ }));
+    expect(await screen.findByText(/Home over the years: Bergen \(… – 2022-06\), Nesttun \(2022-07 – now\)/)).toBeInTheDocument();
+    expect(screen.getByText(/4 visits to everyday places/)).toBeInTheDocument();
+  });
+
+  it("lets a place be marked as a cabin with dates", async () => {
+    mocks.getTripSettings.mockResolvedValue({ ...settings, home_locations: [{ name: "Hytta", latitude: 61, longitude: 10, radius_km: null, kind: "home" }] });
+    mocks.saveTripSettings.mockImplementation(async (s) => s);
+    renderPage();
+    fireEvent.click(await screen.findByRole("button", { name: /Detection settings/ }));
+    fireEvent.change(await screen.findByLabelText("Place type"), { target: { value: "cabin" } });
+    fireEvent.change(screen.getByLabelText("From date"), { target: { value: "2020-01-01" } });
+    fireEvent.click(screen.getByRole("button", { name: /Save settings/ }));
+    await waitFor(() => expect(mocks.saveTripSettings).toHaveBeenCalled());
+    expect(mocks.saveTripSettings.mock.calls[0][0].home_locations[0]).toMatchObject({ kind: "cabin", valid_from: "2020-01-01" });
   });
 });

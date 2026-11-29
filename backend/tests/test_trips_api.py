@@ -192,7 +192,7 @@ def test_naming_prompt_says_who_is_in_most_photos_and_each_image():
     parts = messages[1]["content"]
     text = parts[0]["text"]
     assert "Anna (in 63 of 63 photos), Maia (in 15 of 63 photos)" in text
-    assert "Main person: Anna" in text
+    assert "Appears most often: Anna" in text
     assert "Huseby" not in text
     assert [p.get("text") for p in parts[1:] if p["type"] == "text"] == [
         "Image 1: Anna", "Image 2: Maia, Anna",
@@ -678,3 +678,53 @@ def test_face_matched_whatsapp_photos_are_added(client, db):
     assert t["face_matched_count"] == 4
     assert t["shared_asset_count"] == 0
     assert t["asset_count"] == len(own) + 4
+
+
+def test_small_rejected_group_does_not_hide_a_new_big_holiday():
+    from app.services.trip_service import TripService
+    rejected = Trip(id="r", user_id=TEST_USER_ID, kind="trip", status="rejected", asset_ids_json=[f"a{i}" for i in range(10)])
+    sets = {"r": set(rejected.asset_ids_json)}
+    big = _cand("trip", [f"a{i}" for i in range(500)], km=2000)
+    assert TripService._best_match(big, [rejected], sets, set()) is None
+    assert TripService._decided_container(big, [rejected], sets) is None
+    small = _cand("trip", [f"a{i}" for i in range(9)], km=2000)
+    assert TripService._best_match(small, [rejected], sets, set()) is rejected
+
+
+def test_suggestion_still_follows_its_group_when_it_grows():
+    from app.services.trip_service import TripService
+    sugg = Trip(id="s", user_id=TEST_USER_ID, kind="trip", status="suggested", asset_ids_json=[f"a{i}" for i in range(87)])
+    grown = _cand("trip", [f"a{i}" for i in range(351)], km=491)
+    assert TripService._best_match(grown, [sugg], {"s": set(sugg.asset_ids_json)}, set()) is sugg
+
+
+def test_ai_samples_cover_the_whole_trip():
+    from app.services.trip_service import spread
+    assert spread(list("abcdefgh"), 6) == ["a", "b", "d", "e", "g", "h"]
+    assert spread(list("abc"), 6) == ["a", "b", "c"]
+
+
+def test_naming_prompt_mentions_route_and_cabin():
+    from app.services.trip_service import build_naming_messages
+    trip = Trip(id="t", user_id=TEST_USER_ID, kind="trip", status="suggested", asset_count=50,
+                start_at=datetime(2025, 5, 1), end_at=datetime(2025, 5, 8),
+                places_json=[{"city": "Hytta", "country": None, "count": None, "known": True},
+                             {"city": "Madrid", "country": "Spain", "count": 30}],
+                legs_json=[{"place": "Madrid", "nights": 3}, {"place": "Lisbon", "nights": 1}])
+    text = build_naming_messages(trip, [], "English")[1]["content"][0]["text"]
+    assert "Known place: Hytta" in text
+    assert "Route: Madrid (3 nights) -> Lisbon (1 night)" in text
+    assert "None)" not in text
+
+
+def test_settings_accept_place_types_and_dates(client):
+    s = client.get("/api/trips/settings").json()
+    s["home_locations"] = [
+        {"name": "Old flat", "latitude": 60.39, "longitude": 5.32, "kind": "home", "valid_to": "2022-06-30"},
+        {"name": "Hytta", "latitude": 61.1, "longitude": 10.47, "kind": "cabin"},
+    ]
+    assert client.put("/api/trips/settings", json=s).status_code == 200
+    again = client.get("/api/trips/settings").json()
+    assert again["home_locations"][0]["valid_to"] == "2022-06-30"
+    assert again["home_locations"][1]["kind"] == "cabin"
+    assert again["detect_routine_places"] is True

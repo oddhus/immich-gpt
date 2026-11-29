@@ -2,7 +2,7 @@
 Trips & events: detect groups of photos from time + GPS, name them with
 AI, and turn approved ones into Immich albums.
 """
-from datetime import datetime
+from datetime import date, datetime
 from typing import List, Literal, Optional
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -53,6 +53,11 @@ class HomeLocation(BaseModel):
     latitude: float = Field(ge=-90, le=90)
     longitude: float = Field(ge=-180, le=180)
     radius_km: Optional[float] = Field(default=None, gt=0, le=1000)
+    # "home": lived here (optionally only from/to); "cabin": trips there are
+    # still trips, named after the place; "routine": never a trip on its own.
+    kind: Literal["home", "cabin", "routine"] = "home"
+    valid_from: Optional[date] = None
+    valid_to: Optional[date] = None
 
 
 class TripSettings(BaseModel):
@@ -69,6 +74,7 @@ class TripSettings(BaseModel):
     event_min_assets: int = Field(default=25, ge=1)
     birthday_window_days: int = Field(default=3, ge=0, le=31)
     name_language: str = Field(default="English", max_length=40)
+    detect_routine_places: bool = True
 
 
 class TripOut(BaseModel):
@@ -88,6 +94,7 @@ class TripOut(BaseModel):
     people: list
     birthdays: list
     max_distance_km: Optional[float]
+    legs: list = []
     suggested_name: Optional[str]
     ai_name: Optional[str]
     ai_description: Optional[str]
@@ -127,6 +134,7 @@ def _out(t: Trip, detail: bool = False):
         places=t.places_json or [],
         people=t.people_json or [],
         birthdays=t.birthdays_json or [],
+        legs=t.legs_json or [],
         max_distance_km=t.max_distance_km,
         suggested_name=t.suggested_name,
         ai_name=t.ai_name,
@@ -169,7 +177,7 @@ def update_settings(
     db: Session = Depends(get_db),
     current_user=Depends(require_active_user),
 ):
-    return TripSettings(**save_trip_settings(db, current_user.id, body.model_dump()))
+    return TripSettings(**save_trip_settings(db, current_user.id, body.model_dump(mode="json")))
 
 
 @router.post("/detect")

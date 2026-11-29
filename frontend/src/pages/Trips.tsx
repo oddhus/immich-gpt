@@ -133,8 +133,14 @@ export default function Trips() {
           Scanned {lastDetect.scanned_assets} photos: found {lastDetect.trips} trip{lastDetect.trips === 1 ? "" : "s"}
           {lastDetect.day_trips ? `, ${lastDetect.day_trips} day trips` : ""}
           {` and ${lastDetect.events} event${lastDetect.events === 1 ? "" : "s"}`}.
-          {(lastDetect.ai_names_cleared ?? 0) > 0 && ` ${lastDetect.ai_names_cleared} group${lastDetect.ai_names_cleared === 1 ? "" : "s"} changed enough that${lastDetect.ai_names_cleared === 1 ? "its" : "their"} AI name was cleared (use Name all with AI).`}
+          {(lastDetect.ai_names_cleared ?? 0) > 0 && ` ${lastDetect.ai_names_cleared} group${lastDetect.ai_names_cleared === 1 ? "" : "s"} changed enough that ${lastDetect.ai_names_cleared === 1 ? "its" : "their"} AI name was cleared (use Name all with AI).`}
           {lastDetect.albums_with_new_photos > 0 &&` ${lastDetect.new_photos_for_albums} new photos can be added to ${lastDetect.albums_with_new_photos} existing album${lastDetect.albums_with_new_photos === 1 ? "" : "s"} (see Albums created).`}
+          {(lastDetect.routine_skipped ?? 0) > 0 && ` ${lastDetect.routine_skipped} visit${lastDetect.routine_skipped === 1 ? "" : "s"} to everyday places (work, school, errands) were skipped.`}
+          {lastDetect.home_periods && lastDetect.home_periods.length > 1 && (
+            <div style={{ marginTop: 6 }}>
+              Home over the years: {lastDetect.home_periods.map((h) => `${h.name ?? "home"} (${h.from ? h.from.slice(0, 7) : "…"} – ${h.to ? h.to.slice(0, 7) : "now"})`).join(", ")}.
+            </div>
+          )}
           {lastDetect.skipped_already_decided > 0 && ` ${lastDetect.skipped_already_decided} already decided earlier were left alone.`}
           {lastDetect.scanned_assets === 0 && " Sync your library from the Dashboard first."}
         </div>
@@ -260,6 +266,11 @@ function TripCard({
             ))}
             {trip.max_distance_km != null && (
               <span style={chip}><Home size={11} /> {Math.round(trip.max_distance_km)} km away</span>
+            )}
+            {trip.legs && trip.legs.length > 1 && (
+              <span style={chip} title="Stops on this trip (nights)">
+                Route: {trip.legs.map((l) => `${l.place ?? "?"} (${l.nights})`).join(" → ")}
+              </span>
             )}
             {trip.people.length > 0 && (
               <span style={chip} title={trip.people.map((p) => p.name).join(", ")}>
@@ -461,15 +472,23 @@ function SettingsPanel({ open, onToggle }: { open: boolean; onToggle: () => void
           <div>
             <div style={{ fontSize: 13, color: "#e2e8f0", fontWeight: 600, marginBottom: 6 }}>Home places</div>
             <div style={{ fontSize: 12, color: "#64748b", marginBottom: 8 }}>
-              Photos near these places count as "home". Add a cabin or grandparents' house so visits there
-              aren't treated as trips. Leave empty to auto-detect home from where you take photos most days.
+              <b>Home</b>: where you live (add dates if you moved). <b>Cabin</b>: visits are still trips, named after
+              the place. <b>Everyday place</b>: work, school or family next door, never a trip on its own.
+              With auto-detect on, home is also worked out year by year from where you take photos most days.
             </div>
             {form.home_locations.map((h, i) => (
-              <div key={i} style={{ display: "grid", gridTemplateColumns: "1.2fr 1fr 1fr 0.8fr auto", gap: 8, marginBottom: 6 }}>
+              <div key={i} style={{ display: "grid", gridTemplateColumns: "1.1fr 0.9fr 0.9fr 0.9fr 0.7fr 1fr 1fr auto", gap: 8, marginBottom: 6 }}>
                 <input aria-label="Place name" value={h.name} onChange={(e) => setHome(i, { name: e.target.value })} style={inputStyle} />
+                <select aria-label="Place type" value={h.kind ?? "home"} onChange={(e) => setHome(i, { kind: e.target.value as HomeLocation["kind"] })} style={inputStyle}>
+                  <option value="home">Home</option>
+                  <option value="cabin">Cabin</option>
+                  <option value="routine">Everyday place</option>
+                </select>
                 <input aria-label="Latitude" type="number" step="0.0001" value={h.latitude} onChange={(e) => setHome(i, { latitude: Number(e.target.value) })} style={inputStyle} />
                 <input aria-label="Longitude" type="number" step="0.0001" value={h.longitude} onChange={(e) => setHome(i, { longitude: Number(e.target.value) })} style={inputStyle} />
-                <input aria-label="Radius km" type="number" placeholder="radius km" value={h.radius_km ?? ""} onChange={(e) => setHome(i, { radius_km: e.target.value === "" ? null : Number(e.target.value) })} style={inputStyle} />
+                <input aria-label="Radius km" type="number" placeholder="size km" title="How big the place is. Home: trips still start at the away distance." value={h.radius_km ?? ""} onChange={(e) => setHome(i, { radius_km: e.target.value === "" ? null : Number(e.target.value) })} style={inputStyle} />
+                <input aria-label="From date" type="date" title="Lived/used here from (optional)" value={h.valid_from ?? ""} onChange={(e) => setHome(i, { valid_from: e.target.value || null })} style={inputStyle} />
+                <input aria-label="To date" type="date" title="Lived/used here until (optional)" value={h.valid_to ?? ""} onChange={(e) => setHome(i, { valid_to: e.target.value || null })} style={inputStyle} />
                 <button
                   aria-label="Remove place"
                   onClick={() => set("home_locations", form.home_locations.filter((_, j) => j !== i))}
@@ -480,7 +499,7 @@ function SettingsPanel({ open, onToggle }: { open: boolean; onToggle: () => void
               </div>
             ))}
             <button
-              onClick={() => set("home_locations", [...form.home_locations, { name: form.home_locations.length ? "Cabin" : "Home", latitude: 0, longitude: 0, radius_km: null }])}
+              onClick={() => set("home_locations", [...form.home_locations, { name: form.home_locations.length ? "Cabin" : "Home", latitude: 0, longitude: 0, radius_km: null, kind: form.home_locations.length ? "cabin" : "home", valid_from: null, valid_to: null }])}
               style={btn("transparent", "#7dd3fc", "1px solid #334155")}
             >
               <Plus size={12} /> Add place
@@ -496,7 +515,7 @@ function SettingsPanel({ open, onToggle }: { open: boolean; onToggle: () => void
             <NumberField label="Min photos per trip" value={form.min_assets} onChange={(v) => set("min_assets", v)} />
             <NumberField label="Min nights" value={form.min_nights} onChange={(v) => set("min_nights", v)} />
             <NumberField label="Event: new event after a gap of (hours)" value={form.event_gap_hours} step={0.5} onChange={(v) => set("event_gap_hours", v)} />
-            <NumberField label="Event: min photos" value={form.event_min_assets} onChange={(v) => set("event_min_assets", v)} />
+            <NumberField label="Event: min moments" hint="A burst of photos counts once" value={form.event_min_assets} onChange={(v) => set("event_min_assets", v)} />
             <NumberField label="Birthday window (± days)" value={form.birthday_window_days} onChange={(v) => set("birthday_window_days", v)} hint="Parties are often on a nearby weekend" />
             <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 12, color: "#94a3b8" }}>
               AI name language
@@ -505,7 +524,8 @@ function SettingsPanel({ open, onToggle }: { open: boolean; onToggle: () => void
           </div>
 
           <div style={{ display: "flex", gap: 20, flexWrap: "wrap" }}>
-            <Toggle label="Auto-detect home when no places are set" checked={form.auto_home} onChange={(v) => set("auto_home", v)} />
+            <Toggle label="Auto-detect home over the years" checked={form.auto_home} onChange={(v) => set("auto_home", v)} />
+            <Toggle label="Skip everyday places (work, school)" checked={form.detect_routine_places} onChange={(v) => set("detect_routine_places", v)} />
             <Toggle label="Find events at home (birthdays, Christmas…)" checked={form.detect_home_events} onChange={(v) => set("detect_home_events", v)} />
             <Toggle label="Include day trips" checked={form.include_day_trips} onChange={(v) => set("include_day_trips", v)} />
           </div>

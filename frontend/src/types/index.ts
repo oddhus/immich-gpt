@@ -256,6 +256,7 @@ export interface Trip {
   people: TripPerson[];
   birthdays: TripBirthday[];
   max_distance_km: number | null;
+  legs?: TripLeg[];
   suggested_name: string | null;
   ai_name: string | null;
   ai_description: string | null;
@@ -271,6 +272,9 @@ export interface HomeLocation {
   latitude: number;
   longitude: number;
   radius_km?: number | null;
+  kind?: "home" | "cabin" | "routine";
+  valid_from?: string | null;
+  valid_to?: string | null;
 }
 
 export interface TripSettings {
@@ -287,6 +291,7 @@ export interface TripSettings {
   event_min_assets: number;
   birthday_window_days: number;
   name_language: string;
+  detect_routine_places: boolean;
 }
 
 export interface TripDetectResult {
@@ -300,6 +305,25 @@ export interface TripDetectResult {
   trips: number;
   day_trips: number;
   events: number;
+  routine_skipped?: number;
+  home_periods?: HomePeriod[];
+}
+
+export interface HomePeriod {
+  from: string | null;
+  to: string | null;
+  latitude: number;
+  longitude: number;
+  auto: boolean;
+  name: string | null;
+}
+
+export interface TripLeg {
+  place: string | null;
+  country: string | null;
+  start: string;
+  end: string;
+  nights: number;
 }
 
 // --- People ---
