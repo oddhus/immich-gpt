@@ -26,6 +26,7 @@ from .trip_detection import (
     DetectAsset,
     TripCandidate,
     detect_trips,
+    device_key,
     looks_shared,
     merge_settings,
 )
@@ -119,6 +120,7 @@ def to_detect_asset(asset: Asset, birthdays: Optional[Dict[str, str]] = None) ->
         is_screenshot=_is_screenshot(asset),
         is_shared=looks_shared(asset.original_filename),
         people=people,
+        device=device_key(asset.camera_make, asset.camera_model),
     )
 
 

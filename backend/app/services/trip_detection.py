@@ -78,6 +78,10 @@ class DetectAsset:
     # Received through a chat / social app (WhatsApp, Snapchat, ...).
     is_shared: bool = False
     people: List[dict] = field(default_factory=list)  # [{"id","name","birth_date"}]
+    # Which camera/phone took it. Family members' phones often upload into
+    # the same library; each one is tracked on its own so a photo taken at
+    # home by someone who stayed behind doesn't cut a trip in two.
+    device: Optional[str] = None
 
     @property
     def has_gps(self) -> bool:
@@ -228,17 +232,25 @@ def _smooth_flags(points: List[DetectAsset], flags: List[bool], max_gap: timedel
     return out
 
 
-def _away_segments(
-    gps_points: List[DetectAsset],
-    homes: Sequence[HomePlace],
-    max_gap: timedelta,
-) -> List[List[DetectAsset]]:
-    flags = [is_away(p, homes) for p in gps_points]
-    flags = _smooth_flags(gps_points, flags, timedelta(hours=12))
+def device_key(make: Optional[str], model: Optional[str]) -> Optional[str]:
+    """A stable id for the camera, e.g. ("samsung", "Samsung SM-S908B") -> "sm-s908b"."""
+    mk = (make or "").strip().lower()
+    md = (model or "").strip().lower()
+    if mk and md.startswith(mk):
+        md = md[len(mk):].strip()
+    return md or mk or None
+
+
+def _device_segments(
+    points: List[DetectAsset], homes: Sequence[HomePlace], max_gap: timedelta,
+) -> Tuple[List[List[DetectAsset]], List[datetime]]:
+    """Away segments and home-photo times for one camera."""
+    flags = [is_away(p, homes) for p in points]
+    flags = _smooth_flags(points, flags, timedelta(hours=12))
 
     segments: List[List[DetectAsset]] = []
     current: List[DetectAsset] = []
-    for p, away in zip(gps_points, flags):
+    for p, away in zip(points, flags):
         if away:
             if current and p.taken_at - current[-1].taken_at > max_gap:
                 segments.append(current)
@@ -249,7 +261,51 @@ def _away_segments(
             current = []
     if current:
         segments.append(current)
-    return segments
+    at_home = [p.taken_at for p, away in zip(points, flags) if not away]
+    return segments, at_home
+
+
+def _away_segments(
+    gps_points: List[DetectAsset],
+    homes: Sequence[HomePlace],
+    max_gap: timedelta,
+) -> List[List[DetectAsset]]:
+    """Away-from-home stretches, worked out per camera and then joined.
+
+    Joining rules: stretches that overlap in time are one trip. Stretches
+    with a short gap between them are joined only if none of the cameras
+    involved took a photo at home during the gap.
+    """
+    by_device: Dict[Optional[str], List[DetectAsset]] = defaultdict(list)
+    for p in gps_points:
+        by_device[p.device].append(p)
+
+    pieces: List[Tuple[Optional[str], List[DetectAsset]]] = []
+    home_times: Dict[Optional[str], List[datetime]] = {}
+    for dev, points in by_device.items():
+        segs, at_home = _device_segments(points, homes, max_gap)
+        pieces.extend((dev, s) for s in segs)
+        home_times[dev] = at_home
+    pieces.sort(key=lambda x: x[1][0].taken_at)
+
+    def home_between(devices: set, start: datetime, end: datetime) -> bool:
+        return any(start < t < end for d in devices for t in home_times[d])
+
+    merged: List[Tuple[set, List[DetectAsset]]] = []
+    for dev, seg in pieces:
+        if merged:
+            devs, cur = merged[-1]
+            cur_end = max(p.taken_at for p in cur)
+            start = seg[0].taken_at
+            if start <= cur_end or (
+                start - cur_end <= max_gap and not home_between(devs | {dev}, cur_end, start)
+            ):
+                cur.extend(seg)
+                devs.add(dev)
+                continue
+        merged.append(({dev}, list(seg)))
+
+    return [sorted(seg, key=lambda a: (a.taken_at, a.id)) for _, seg in merged]
 
 
 def detect_trips(

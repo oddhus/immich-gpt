@@ -142,6 +142,52 @@ def test_single_stray_home_point_does_not_split_trip():
     assert len(result) == 1
 
 
+def _on(device, assets):
+    for a in assets:
+        a.device = device
+    return assets
+
+
+def test_photos_at_home_from_another_phone_do_not_split_a_trip():
+    home = _on("s22", _home_life(datetime(2025, 1, 1), 120))
+    trip = []
+    for d in range(4):
+        trip += _burst(datetime(2025, 6, 10 + d, 10), ROME, 6, "Rome", "Italy", 30)
+    _on("s25", trip)
+    # Someone who stayed home takes two photos there in the middle of the trip.
+    at_home = _on("s22", [_a(datetime(2025, 6, 11, 12, 5), OSLO, "Oslo", "Norway"),
+                          _a(datetime(2025, 6, 11, 12, 6), OSLO, "Oslo", "Norway")])
+    result = detect_trips(home + trip + at_home, NO_EVENTS)
+    assert len(result) == 1
+    assert len(result[0].asset_ids) == len(trip)
+    assert not {a.id for a in at_home} & set(result[0].asset_ids)
+
+
+def test_two_home_photos_from_the_same_phone_still_split_a_trip():
+    home = _home_life(datetime(2025, 1, 1), 120)
+    # Each runs overnight (20 photos an hour apart) so both count as trips.
+    first = _burst(datetime(2025, 6, 10, 10), ROME, 20, "Rome", "Italy", 60)
+    second = _burst(datetime(2025, 6, 12, 10), ROME, 20, "Rome", "Italy", 60)
+    back_home = [_a(datetime(2025, 6, 11, 12, 5), OSLO), _a(datetime(2025, 6, 11, 12, 6), OSLO)]
+    assert len(detect_trips(home + first + second + back_home, NO_EVENTS)) == 2
+
+
+def test_two_phones_on_the_same_trip_make_one_trip():
+    home = _home_life(datetime(2025, 1, 1), 120)
+    mine = _on("s25", _burst(datetime(2025, 6, 10, 10), ROME, 20, "Rome", "Italy", 30))
+    theirs = _on("s22", _burst(datetime(2025, 6, 11, 10), ROME, 20, "Rome", "Italy", 30))
+    result = detect_trips(home + mine + theirs, NO_EVENTS)
+    assert len(result) == 1
+    assert len(result[0].asset_ids) == 40
+
+
+def test_device_key_ignores_repeated_make():
+    from app.services.trip_detection import device_key
+    assert device_key("samsung", "SM-S908B") == device_key("Samsung", "Samsung SM-S908B") == "sm-s908b"
+    assert device_key("Samsung", None) == "samsung"
+    assert device_key(None, None) is None
+
+
 def test_small_trip_is_dropped_and_day_trips_are_optional():
     home = _home_life(datetime(2025, 1, 1), 120)
     tiny_trip = _burst(datetime(2025, 6, 10, 20), ROME, 3, "Rome", "Italy", 400)  # spans a night, 3 photos
