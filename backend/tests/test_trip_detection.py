@@ -262,6 +262,27 @@ def test_multi_country_trip_name():
     assert name == "France, Belgium & Netherlands · July–August 2025"
 
 
+FLAT = (59.900, 10.700)    # about 3 km from OSLO
+
+
+def test_event_splits_when_people_move_after_a_long_pause():
+    home = _home_life(datetime(2025, 1, 1), 120)
+    events = {"detect_home_events": True, "event_gap_hours": 6, "event_min_assets": 20}
+    morning = _burst(datetime(2025, 11, 21, 10), FLAT, 22, "Oslo", "Norway", 1)
+    outing = _burst(datetime(2025, 11, 21, 13, 30), OSLO, 25, "Oslo", "Norway", 3)
+    result = [c for c in detect_trips(home + morning + outing, events) if c.kind == "event"]
+    assert sorted(len(c.asset_ids) for c in result) == [22, 25]
+
+
+def test_event_does_not_split_on_a_pause_in_the_same_place():
+    home = _home_life(datetime(2025, 1, 1), 120)
+    events = {"detect_home_events": True, "event_gap_hours": 6, "event_min_assets": 20}
+    part1 = _burst(datetime(2025, 11, 21, 10), FLAT, 22, "Oslo", "Norway", 1)
+    part2 = _burst(datetime(2025, 11, 21, 13, 30), FLAT, 25, "Oslo", "Norway", 3)
+    result = [c for c in detect_trips(home + part1 + part2, events) if c.kind == "event"]
+    assert [len(c.asset_ids) for c in result] == [47]
+
+
 def test_norwegian_fallback_names():
     no = "Norwegian"
     places = [{"city": "Sauda", "country": "Norway"}, {"city": "Sand", "country": "Norway"},

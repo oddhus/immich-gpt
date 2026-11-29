@@ -380,8 +380,9 @@ def _detect_events(
     burst: List[DetectAsset] = []
 
     def flush():
-        if len(burst) >= int(cfg["event_min_assets"]):
-            events.append(_build_candidate("event", list(burst), cfg, max_distance_km=None, shared=shared))
+        for piece in _split_on_moves(burst):
+            if len(piece) >= int(cfg["event_min_assets"]):
+                events.append(_build_candidate("event", piece, cfg, max_distance_km=None, shared=shared))
 
     for a in remaining:
         if burst and a.taken_at - burst[-1].taken_at > gap:
@@ -391,6 +392,32 @@ def _detect_events(
     if burst:
         flush()
     return events
+
+
+# Inside an event, a pause this long followed by photos this far away
+# starts a new event (e.g. a morning at a flat, then an outing elsewhere).
+EVENT_SPLIT_PAUSE = timedelta(hours=2)
+EVENT_SPLIT_KM = 0.5
+
+
+def _split_on_moves(burst: List[DetectAsset]) -> List[List[DetectAsset]]:
+    pauses = [
+        i for i in range(1, len(burst))
+        if burst[i].taken_at - burst[i - 1].taken_at >= EVENT_SPLIT_PAUSE
+    ]
+    pieces: List[List[DetectAsset]] = []
+    start = 0
+    for n, i in enumerate(pauses):
+        next_pause = pauses[n + 1] if n + 1 < len(pauses) else len(burst)
+        before = next((a for a in reversed(burst[start:i]) if a.has_gps), None)
+        after = next((a for a in burst[i:next_pause] if a.has_gps), None)
+        if before and after and haversine_km(
+            before.latitude, before.longitude, after.latitude, after.longitude,
+        ) >= EVENT_SPLIT_KM:
+            pieces.append(burst[start:i])
+            start = i
+    pieces.append(burst[start:])
+    return pieces
 
 
 # ---------------------------------------------------------------------------

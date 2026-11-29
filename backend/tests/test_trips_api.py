@@ -200,6 +200,18 @@ def test_naming_prompt_says_who_is_in_most_photos_and_each_image():
     assert [p["type"] for p in parts] == ["text", "text", "image_url", "text", "image_url"]
 
 
+def test_naming_prompt_gives_the_season_from_the_dates():
+    from app.services.trip_service import build_naming_messages, season_label
+
+    assert season_label(datetime(2026, 11, 21, 10), datetime(2026, 11, 21, 15)) == "autumn (November)"
+    assert season_label(datetime(2026, 8, 30), datetime(2026, 9, 2)) == "summer to autumn (August–September)"
+    assert season_label(datetime(2026, 12, 28), datetime(2027, 1, 2)) == "winter (December–January)"
+    trip = Trip(id="t", user_id=TEST_USER_ID, kind="event", status="suggested", asset_count=5,
+                start_at=datetime(2026, 11, 21, 10), end_at=datetime(2026, 11, 21, 15))
+    text = build_naming_messages(trip, [], "Norwegian")[1]["content"][0]["text"]
+    assert "Season: autumn (November)" in text
+
+
 def test_naming_prompt_keeps_full_names_when_first_names_clash():
     from app.services.trip_service import short_names
 

@@ -223,7 +223,7 @@ function TripCard({
             <span style={{ ...chip, background: "transparent", border: `1px solid ${color}`, color }}>
               {KIND_LABEL[trip.kind] ?? trip.kind}
             </span>
-            {trip.ai_is_trip === "no" && (
+            {trip.ai_is_trip === "no" && trip.kind !== "event" && (
               <span style={{ ...chip, color: "#fbbf24" }} title="The AI thinks this may be routine, not a trip">
                 AI: maybe not a trip
               </span>

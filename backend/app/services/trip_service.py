@@ -478,6 +478,21 @@ def display_name(trip: Trip) -> str:
     return trip.name or trip.ai_name or trip.suggested_name or "Trip"
 
 
+_SEASONS = {12: "winter", 1: "winter", 2: "winter", 3: "spring", 4: "spring", 5: "spring",
+            6: "summer", 7: "summer", 8: "summer", 9: "autumn", 10: "autumn", 11: "autumn"}
+
+
+def season_label(start: Optional[datetime], end: Optional[datetime]) -> str:
+    """e.g. "autumn (November)" or "summer to autumn (August–September)"."""
+    if start is None:
+        return "unknown"
+    end = end or start
+    s, e = _SEASONS[start.month], _SEASONS[end.month]
+    m1, m2 = start.strftime("%B"), end.strftime("%B")
+    months = m1 if (start.year, start.month) == (end.year, end.month) else f"{m1}–{m2}"
+    return f"{s} ({months})" if s == e else f"{s} to {e} ({months})"
+
+
 def short_names(names: Sequence[str]) -> Dict[str, str]:
     """Map full names to first names, keeping the full name when two people share one."""
     firsts = Counter(n.split()[0] for n in names if n.split())
@@ -538,6 +553,8 @@ def build_naming_messages(
         "People are identified by face recognition, which is more reliable than guessing "
         "from how someone looks: the person in most photos is the main subject, and each "
         "sample image says who was recognised in it. Refer to people by the names given. "
+        "Take the season and month from the dates given (Northern Hemisphere), never from "
+        "how the pictures look: do not call November summer because the sun is out. "
         f"Write the name and description in {language}. "
         'Return ONLY JSON: {"name": string (max 60 characters), '
         '"description": string (1-2 sentences), '
@@ -547,6 +564,7 @@ def build_naming_messages(
     text = (
         f"Group type: {kind}\n"
         f"From: {fmt(trip.start_at)}\nTo: {fmt(trip.end_at)}\n"
+        f"Season: {season_label(trip.start_at, trip.end_at)}\n"
         f"Photos: {trip.asset_count}\n"
         f"Places (photo counts): {places}\n"
         f"Max distance from home: {trip.max_distance_km or 'n/a'} km\n"
