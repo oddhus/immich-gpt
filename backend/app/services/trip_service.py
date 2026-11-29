@@ -28,6 +28,7 @@ from .trip_detection import (
     TripCandidate,
     detect_trips,
     device_key,
+    is_norwegian,
     looks_shared,
     merge_settings,
 )
@@ -623,6 +624,10 @@ def short_names(names: Sequence[str]) -> Dict[str, str]:
     }
 
 
+NAME_EXAMPLES_EN = "'Sauda, Easter 2024', 'Anna turns 5', 'Copenhagen, June 2023', 'Christmas in Levanger 2025', 'Ulriken hike, May 2024'"
+NAME_EXAMPLES_NO = "'Sauda, påsken 2024', 'Anna 5 år', 'København, juni 2023', 'Jul i Levanger 2025', 'Tur til Ulriken, mai 2024'"
+
+
 def build_naming_messages(
     trip: Trip,
     images: List[str],
@@ -674,10 +679,19 @@ def build_naming_messages(
         "event": "an event at or near home (a burst of photos within a few hours)",
     }.get(trip.kind, trip.kind)
 
+    examples = NAME_EXAMPLES_NO if is_norwegian(language) else NAME_EXAMPLES_EN
     system = (
         "You name albums in a private family photo library. "
         "Given details about a group of photos and a few sample images, "
-        "propose a short, warm, specific album name the family would recognise. "
+        "propose a plain, informative album name, the way a family labels its own albums: "
+        "where, when, and the occasion if there is one. "
+        "No adjectives, no feelings and no marketing language "
+        "(not 'cosy', 'magical', 'wonderful', 'unforgettable', 'adventure', 'memories'). "
+        f"Good names look like: {examples}. "
+        "The description is one short factual sentence (two at most) about the whole group: "
+        "where, who and the main activity (e.g. hiking, swimming, a birthday party). "
+        "Summarise; do not describe individual pictures, and add no adjectives about mood or weather. "
+        "Use simple everyday words. "
         "Use place names and occasions when they are clear; never invent facts. "
         "People are identified by face recognition, which is more reliable than guessing "
         "from how someone looks. Whoever appears most often is usually central, though not "
@@ -687,7 +701,7 @@ def build_naming_messages(
         "how the pictures look: do not call November summer because the sun is out. "
         f"Write the name and description in {language}. "
         'Return ONLY JSON: {"name": string (max 60 characters), '
-        '"description": string (1-2 sentences), '
+        '"description": string (1 short sentence, 2 at most), '
         '"is_real_trip": boolean (false if it looks like commuting, work or routine), '
         '"confidence": number 0-1}.'
     )
