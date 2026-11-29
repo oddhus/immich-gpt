@@ -4,12 +4,14 @@ from datetime import datetime, timedelta
 
 from app.services.trip_detection import (
     DetectAsset,
+    DEFAULT_TRIP_SETTINGS,
     count_moments,
     detect_home_timeline,
     detect_trips,
     find_birthdays,
     find_legs,
     plausible,
+    resolve_homes,
     split_shared_by_faces,
     suggest_name,
 )
@@ -102,6 +104,30 @@ def test_configured_home_with_dates_only_applies_then():
     assert detect_trips(home + oslo_then, settings) == []
     later_visit = _stay(OSLO, datetime(2025, 3, 3), 2, city="Oslo", country="Norway")
     assert len(detect_trips(_away(home, later_visit) + oslo_then + later_visit, settings)) == 1
+
+
+def test_a_weekday_only_place_does_not_become_home():
+    home = _life(OSLO, datetime(2020, 1, 1), 730)
+    school = []
+    day = datetime(2020, 8, 17, 10)      # a Monday
+    for week in range(40):
+        for wd in range(5):
+            school.append(_a(day + timedelta(weeks=week, days=wd), OFFICE, "Drammen", "Norway"))
+    homes = detect_home_timeline(home + school, 10)
+    assert all(abs(h.latitude - OSLO[0]) < 0.05 for h in homes)
+
+
+def test_dated_homes_win_over_auto_detection_in_their_years():
+    # Photos say Drammen on most days in 2020–21, but the user says they lived in Oslo.
+    drammen = _life(OFFICE, datetime(2020, 1, 1), 730)
+    bergen = _life(BERGEN, datetime(2022, 1, 1), 365)
+    settings = {**DEFAULT_TRIP_SETTINGS, "home_locations": [
+        {"name": "Oslo", "latitude": OSLO[0], "longitude": OSLO[1], "valid_to": "2021-12-31"},
+    ]}
+    homes = resolve_homes(drammen + bergen, settings)
+    auto = [h for h in homes if h.auto]
+    assert auto and all(h.valid_from and h.valid_from.year >= 2022 for h in auto)
+    assert all(abs(h.latitude - BERGEN[0]) < 0.05 for h in auto)
 
 
 # -- place types --------------------------------------------------------------

@@ -34,7 +34,7 @@ import bisect
 import math
 import re
 from collections import Counter, defaultdict
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta
 from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 
@@ -204,6 +204,10 @@ _CELL_DEG = 0.02
 # A three-week holiday can't qualify; living somewhere does.
 HOME_MIN_DAYS = 30
 HOME_MIN_MONTHS = 4
+# Home gets photos at weekends too. A place photographed only on weekdays
+# (work, school, a folk high school day) is not home.
+HOME_MIN_WEEKEND_SHARE = 0.1
+HOME_WEEKDAY_CHECK_MIN_DAYS = 8
 
 
 def _cell(lat: float, lon: float) -> Tuple[int, int]:
@@ -278,6 +282,33 @@ def _month_end(idx: int) -> date:
     return _month_start(idx + 1) - timedelta(days=1)
 
 
+def _weekday_only(days: set) -> bool:
+    if len(days) < HOME_WEEKDAY_CHECK_MIN_DAYS:
+        return False
+    weekend = sum(1 for d in days if d.weekday() >= 5)
+    return weekend < HOME_MIN_WEEKEND_SHARE * len(days)
+
+
+def _without_dates(home: HomePlace, covered: Sequence[Tuple[date, date]]) -> List[HomePlace]:
+    """*home* with the date ranges in *covered* cut out (may split it)."""
+    pieces = [(home.valid_from or date.min, home.valid_to or date.max)]
+    for cs, ce in covered:
+        nxt = []
+        for s, e in pieces:
+            if ce < s or cs > e:
+                nxt.append((s, e))
+                continue
+            if s < cs:
+                nxt.append((s, cs - timedelta(days=1)))
+            if e > ce:
+                nxt.append((ce + timedelta(days=1), e))
+        pieces = nxt
+    return [
+        replace(home, valid_from=None if s == date.min else s, valid_to=None if e == date.max else e)
+        for s, e in pieces
+    ]
+
+
 def detect_home_timeline(
     assets: Sequence[DetectAsset],
     radius_km: float,
@@ -312,6 +343,8 @@ def detect_home_timeline(
             for c, ds in per_month.get(w, {}).items():
                 days[c] |= ds
                 months[c].add(w)
+        for c in [c for c, ds in days.items() if _weekday_only(ds)]:
+            del days[c]
         best = _best_block(days, months)
         if best and best[1] >= HOME_MIN_DAYS and best[2] >= HOME_MIN_MONTHS:
             chosen[m] = best[0]
@@ -400,8 +433,15 @@ def resolve_homes(assets: Sequence[DetectAsset], settings: dict) -> List[HomePla
         except (KeyError, TypeError, ValueError):
             continue
     if settings.get("auto_home", True):
-        cabins = [p for p in places if p.kind == "cabin"]
-        places.extend(detect_home_timeline(assets, away_km, exclude=cabins))
+        known = [p for p in places if p.kind in ("cabin", "routine")]
+        # Homes the user gave dates for win over auto-detection in those
+        # years; auto-detection only fills the years they left open.
+        covered = [
+            (p.valid_from or date.min, p.valid_to or date.max)
+            for p in places if p.kind == "home" and (p.valid_from or p.valid_to)
+        ]
+        for auto in detect_home_timeline(assets, away_km, exclude=known):
+            places.extend(_without_dates(auto, covered))
     if not any(p.kind == "home" for p in places) and settings.get("auto_home", True):
         auto = detect_home(assets, away_km)
         if auto:
