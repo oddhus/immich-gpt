@@ -532,6 +532,15 @@ def device_key(make: Optional[str], model: Optional[str]) -> Optional[str]:
 # the photos on both sides are this close together and nobody was home.
 BRIDGE_MAX_DAYS = 7
 BRIDGE_MAX_KM = 20.0
+# Far from home a phone may only come out now and then while a camera
+# without GPS does the shooting. Two sightings this far away, up to two
+# weeks apart, are one trip when nobody was seen at home in between and
+# some camera kept taking photos (no quiet gap longer than max_gap_days).
+FAR_KM = 300.0
+LONG_BRIDGE_MAX_DAYS = 14
+# ...and the two sightings are in the same part of the world: flying from
+# one holiday straight on to the next keeps them two trips.
+LONG_BRIDGE_MAX_KM = 1000.0
 
 
 def _classify(
@@ -551,11 +560,31 @@ def _classify(
 
 def _device_segments(
     points: List[DetectAsset], away: Dict[str, bool], max_gap: timedelta, home_times: List[datetime],
+    far: frozenset = frozenset(), activity: Sequence[datetime] = (),
 ) -> List[List[DetectAsset]]:
     """Away segments for one camera."""
     def home_between(t1: datetime, t2: datetime) -> bool:
         i = bisect.bisect_right(home_times, t1)
         return i < len(home_times) and home_times[i] < t2
+
+    def busy_between(t1: datetime, t2: datetime) -> bool:
+        last = t1
+        i = bisect.bisect_right(activity, t1)
+        while i < len(activity) and activity[i] < t2:
+            if activity[i] - last > max_gap:
+                return False
+            last = activity[i]
+            i += 1
+        return t2 - last <= max_gap
+
+    def long_bridge(prev: DetectAsset, p: DetectAsset) -> bool:
+        return (
+            prev.id in far and p.id in far
+            and p.taken_at - prev.taken_at <= timedelta(days=LONG_BRIDGE_MAX_DAYS)
+            and haversine_km(prev.latitude, prev.longitude, p.latitude, p.longitude) <= LONG_BRIDGE_MAX_KM
+            and not home_between(prev.taken_at, p.taken_at)
+            and busy_between(prev.taken_at, p.taken_at)
+        )
 
     segments: List[List[DetectAsset]] = []
     current: List[DetectAsset] = []
@@ -567,7 +596,7 @@ def _device_segments(
                     p.taken_at - prev.taken_at <= timedelta(days=BRIDGE_MAX_DAYS)
                     and haversine_km(prev.latitude, prev.longitude, p.latitude, p.longitude) <= BRIDGE_MAX_KM
                     and not home_between(prev.taken_at, p.taken_at)
-                )
+                ) or long_bridge(prev, p)
                 if not bridge:
                     segments.append(current)
                     current = []
@@ -635,6 +664,8 @@ def _away_groups(
     by_device: Dict[Optional[str], List[DetectAsset]],
     away: Dict[str, bool],
     max_gap: timedelta,
+    far: frozenset = frozenset(),
+    activity: Sequence[datetime] = (),
 ) -> List[_Group]:
     """Away-from-home stretches, worked out per camera and then joined.
 
@@ -649,7 +680,7 @@ def _away_groups(
 
     pieces: List[Tuple[Optional[str], List[DetectAsset]]] = []
     for dev, points in by_device.items():
-        pieces.extend((dev, s) for s in _device_segments(points, away, max_gap, all_home))
+        pieces.extend((dev, s) for s in _device_segments(points, away, max_gap, all_home, far, activity))
     pieces.sort(key=lambda x: x[1][0].taken_at)
 
     def home_between(devices: set, start: datetime, end: datetime) -> bool:
@@ -698,6 +729,13 @@ TRIP_EDGE = timedelta(hours=6)
 # A camera session (photos less than this apart) is never cut in two: photos
 # just past TRIP_EDGE still join when the session runs on into the trip.
 SESSION_GAP = timedelta(hours=2)
+# On a trip far from home, photos from cameras that say nothing about where
+# they were (no GPS, or none from that camera within NEAREST_GPS_WITHIN) join
+# it while the trip lasts, and on the days before the phone's first and after
+# its last photo there: up to FAR_EDGE_DAYS calendar days, photos at most
+# FAR_EDGE_CHAIN apart, never past a photo taken at home.
+FAR_EDGE_DAYS = 2
+FAR_EDGE_CHAIN = timedelta(hours=36)
 
 
 def _assign_no_gps(
@@ -705,6 +743,7 @@ def _assign_no_gps(
     groups: List[_Group],
     by_device: Dict[Optional[str], List[DetectAsset]],
     away: Dict[str, bool],
+    far: frozenset = frozenset(),
 ) -> Tuple[Dict[int, List[DetectAsset]], set]:
     """Decide which trip (if any) each photo without GPS belongs to.
 
@@ -781,7 +820,67 @@ def _assign_no_gps(
                     break
                 out[gi].append(a)
                 hi = a.taken_at
+
+    if far:
+        _grow_far_edges(no_gps, groups, by_device, away, far, out)
     return out, away_elsewhere
+
+
+def _grow_far_edges(
+    no_gps: List[DetectAsset],
+    groups: List[_Group],
+    by_device: Dict[Optional[str], List[DetectAsset]],
+    away: Dict[str, bool],
+    far: frozenset,
+    out: Dict[int, List[DetectAsset]],
+) -> None:
+    home_times = sorted(p.taken_at for pts in by_device.values() for p in pts if not away[p.id])
+    taken = {a.id for members in out.values() for a in members}
+    times = {d: [p.taken_at for p in pts] for d, pts in by_device.items()}
+
+    def silent(a: DetectAsset) -> bool:
+        """The camera has no GPS photo near this one to say where it was."""
+        ts = times.get(a.device)
+        if not ts:
+            return True
+        i = bisect.bisect_left(ts, a.taken_at)
+        return all(abs(ts[j] - a.taken_at) > NEAREST_GPS_WITHIN for j in (i - 1, i) if 0 <= j < len(ts))
+
+    loose = [a for a in no_gps if a.id not in taken and a.device is not None and silent(a)]
+    if not loose:
+        return
+
+    def home_between(t1: datetime, t2: datetime) -> bool:
+        i = bisect.bisect_right(home_times, t1)
+        return i < len(home_times) and home_times[i] < t2
+
+    for gi, g in enumerate(groups):
+        if not any(p.id in far for p in g.points):
+            continue
+        for a in loose:
+            if g.start <= a.taken_at <= g.end and a.id not in taken:
+                out[gi].append(a)
+                taken.add(a.id)
+        members = sorted(a.taken_at for a in g.points + out[gi])
+        lo, hi = members[0], members[-1]
+        first_day = g.start.date() - timedelta(days=FAR_EDGE_DAYS)
+        last_day = g.end.date() + timedelta(days=FAR_EDGE_DAYS)
+        for a in reversed([a for a in loose if a.taken_at < lo and a.id not in taken]):
+            if lo - a.taken_at > FAR_EDGE_CHAIN or a.taken_at.date() < first_day:
+                break
+            if home_between(a.taken_at, g.start):
+                break
+            out[gi].append(a)
+            taken.add(a.id)
+            lo = a.taken_at
+        for a in (a for a in loose if a.taken_at > hi and a.id not in taken):
+            if a.taken_at - hi > FAR_EDGE_CHAIN or a.taken_at.date() > last_day:
+                break
+            if home_between(g.end, a.taken_at):
+                break
+            out[gi].append(a)
+            taken.add(a.id)
+            hi = a.taken_at
 
 
 # Photos within this many seconds of each other are one "moment" (a burst,
@@ -907,8 +1006,13 @@ def detect_trips(
     max_gap = timedelta(days=float(cfg["max_gap_days"]))
 
     by_device, away = _classify(gps_points, homes, away_km)
-    groups = _away_groups(by_device, away, max_gap)
-    extra, away_no_gps = _assign_no_gps(no_gps, groups, by_device, away)
+    far = frozenset(
+        p.id for p in gps_points
+        if away[p.id] and (distance_from_home_km(p, homes) or 0.0) >= FAR_KM
+    )
+    activity = [a.taken_at for a in usable]   # already in time order
+    groups = _away_groups(by_device, away, max_gap, far, activity)
+    extra, away_no_gps = _assign_no_gps(no_gps, groups, by_device, away, far)
     routine = (
         find_routine_cells([p for p in gps_points if away[p.id]], homes)
         if cfg.get("detect_routine_places", True) else set()

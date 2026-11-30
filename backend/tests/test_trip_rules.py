@@ -217,6 +217,65 @@ def test_a_camera_without_gps_joins_the_hours_around_a_trip_day():
     assert len(trips[0].asset_ids) == 40
 
 
+def _camera_days(start, days, per_day=10, device="g7"):
+    return [_a(start + timedelta(days=d, hours=10, minutes=30 * i), device=device)
+            for d in range(days) for i in range(per_day)]
+
+
+def test_a_far_trip_shot_mostly_on_a_camera_without_gps_stays_one_trip():
+    """Montenegro and Croatia: the phone came out on day 2 and day 12 only."""
+    home = _life(BERGEN, datetime(2018, 5, 1), 90, device="phone")
+    camera = _camera_days(datetime(2018, 6, 24), 14)
+    phone = [_a(datetime(2018, 6, 25, 13), ROME, "Kotor", "Montenegro", device="phone"),
+             _a(datetime(2018, 6, 25, 14), ROME, "Kotor", "Montenegro", device="phone"),
+             _a(datetime(2018, 7, 5, 15), ROME, "Dubrovnik", "Croatia", device="phone")]
+    trips = detect_trips(_away(home, camera) + camera + phone, NO_EVENTS)
+    assert len(trips) == 1
+    ids = set(trips[0].asset_ids)
+    assert {a.id for a in camera} <= ids
+    assert {a.id for a in phone} <= ids
+
+
+def test_flying_from_one_holiday_straight_to_the_next_keeps_two_trips():
+    home = _life(BERGEN, datetime(2018, 5, 1), 90, device="phone")
+    camera = _camera_days(datetime(2018, 6, 24), 14)
+    phone = [_a(datetime(2018, 6, 25, 13), LISBON, "Lisbon", "Portugal", device="phone"),
+             _a(datetime(2018, 7, 5, 15), ROME, "Rome", "Italy", device="phone")]
+    trips = detect_trips(_away(home, camera) + camera + phone, NO_EVENTS)
+    assert not any({phone[0].id, phone[1].id} <= set(t.asset_ids) for t in trips)
+
+
+def test_a_guest_camera_with_gps_on_other_days_joins_a_far_trip():
+    home = _life(BERGEN, datetime(2018, 5, 1), 90, device="phone")
+    trip = _stay(ROME, datetime(2018, 6, 25), 4, city="Rome", country="Italy", device="phone")
+    guest_elsewhere = _a(datetime(2018, 1, 10, 12), BERGEN, "Bergen", "Norway", device="guest")
+    guest = [_a(datetime(2018, 6, 27, 11, i), device="guest") for i in range(20)]
+    trips = detect_trips(_away(home, trip) + trip + guest + [guest_elsewhere], NO_EVENTS)
+    assert len(trips) == 1
+    assert {a.id for a in guest} <= set(trips[0].asset_ids)
+
+
+def test_far_sightings_with_a_day_at_home_between_stay_two_trips():
+    home = _life(BERGEN, datetime(2018, 5, 1), 90, device="phone")
+    camera = _camera_days(datetime(2018, 6, 24), 14)
+    phone = [_a(datetime(2018, 6, 25, 13), ROME, "Rome", "Italy", device="phone"),
+             _a(datetime(2018, 7, 5, 15), ROME, "Rome", "Italy", device="phone")]
+    at_home = [_a(datetime(2018, 6, 30, 12), BERGEN, "Home", "Norway", device="phone")]
+    trips = detect_trips(_away(home, camera) + camera + phone + at_home, NO_EVENTS)
+    assert len(trips) != 1 or not {a.id for a in phone} <= set(trips[0].asset_ids)
+
+
+def test_far_sightings_with_a_quiet_week_between_stay_apart():
+    home = _life(BERGEN, datetime(2018, 5, 1), 90, device="phone")
+    first = _camera_days(datetime(2018, 6, 24), 3)
+    second = _camera_days(datetime(2018, 7, 4), 3)
+    phone = [_a(datetime(2018, 6, 25, 13), ROME, "Rome", "Italy", device="phone"),
+             _a(datetime(2018, 7, 5, 15), ROME, "Rome", "Italy", device="phone")]
+    trips = detect_trips(_away(home, first + second) + first + second + phone,
+                         {**NO_EVENTS, "include_day_trips": True, "day_trip_min_assets": 5})
+    assert not any({phone[0].id, phone[1].id} <= set(t.asset_ids) for t in trips)
+
+
 # -- several cameras -----------------------------------------------------------
 
 def test_two_phones_on_different_trips_at_the_same_time_stay_apart():
