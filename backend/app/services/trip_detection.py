@@ -861,26 +861,29 @@ def _grow_far_edges(
             if g.start <= a.taken_at <= g.end and a.id not in taken:
                 out[gi].append(a)
                 taken.add(a.id)
+        # Walk outwards from the phone's first/last sighting. Photos already
+        # placed out there (by other rules) keep the chain going.
         members = sorted(a.taken_at for a in g.points + out[gi])
-        lo, hi = members[0], members[-1]
         first_day = g.start.date() - timedelta(days=FAR_EDGE_DAYS)
         last_day = g.end.date() + timedelta(days=FAR_EDGE_DAYS)
-        for a in reversed([a for a in loose if a.taken_at < lo and a.id not in taken]):
-            if lo - a.taken_at > FAR_EDGE_CHAIN or a.taken_at.date() < first_day:
+        for a in reversed([a for a in loose if a.taken_at < g.start and a.id not in taken]):
+            nxt = members[bisect.bisect_right(members, a.taken_at)]
+            if nxt - a.taken_at > FAR_EDGE_CHAIN or a.taken_at.date() < first_day:
                 break
             if home_between(a.taken_at, g.start):
                 break
             out[gi].append(a)
             taken.add(a.id)
-            lo = a.taken_at
-        for a in (a for a in loose if a.taken_at > hi and a.id not in taken):
-            if a.taken_at - hi > FAR_EDGE_CHAIN or a.taken_at.date() > last_day:
+            bisect.insort(members, a.taken_at)
+        for a in (a for a in loose if a.taken_at > g.end and a.id not in taken):
+            prev = members[bisect.bisect_left(members, a.taken_at) - 1]
+            if a.taken_at - prev > FAR_EDGE_CHAIN or a.taken_at.date() > last_day:
                 break
             if home_between(g.end, a.taken_at):
                 break
             out[gi].append(a)
             taken.add(a.id)
-            hi = a.taken_at
+            bisect.insort(members, a.taken_at)
 
 
 # Photos within this many seconds of each other are one "moment" (a burst,

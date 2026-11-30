@@ -255,6 +255,19 @@ def test_a_guest_camera_with_gps_on_other_days_joins_a_far_trip():
     assert {a.id for a in guest} <= set(trips[0].asset_ids)
 
 
+def test_far_trip_edges_take_photos_between_an_early_session_and_the_first_sighting():
+    home = _life(BERGEN, datetime(2018, 5, 1), 90, device="phone")
+    trip = _stay(ROME, datetime(2018, 6, 27), 3, city="Rome", country="Italy", device="phone")
+    early = [_a(datetime(2018, 6, 27, 0, 30) + timedelta(hours=h), device="phone") for h in range(9)]
+    guest_elsewhere = _a(datetime(2018, 1, 10, 12), BERGEN, "Bergen", "Norway", device="guest")
+    guest = [_a(datetime(2018, 6, 27, 5, i), device="guest") for i in range(10)]
+    trips = detect_trips(_away(home, early + trip) + trip + early + guest + [guest_elsewhere], NO_EVENTS)
+    assert len(trips) == 1
+    ids = set(trips[0].asset_ids)
+    assert {a.id for a in early} <= ids
+    assert {a.id for a in guest} <= ids
+
+
 def test_far_sightings_with_a_day_at_home_between_stay_two_trips():
     home = _life(BERGEN, datetime(2018, 5, 1), 90, device="phone")
     camera = _camera_days(datetime(2018, 6, 24), 14)
