@@ -378,9 +378,12 @@ class TripService:
             raise ValueError("Both groups are already albums in Immich; delete one there first")
 
         keep, other = (source, target) if source.immich_album_id else (target, source)
-        other_ids = list(other.asset_ids_json or []) + list(other.pending_asset_ids_json or [])
         starts = [t.start_at for t in (keep, other) if t.start_at]
         ends = [t.end_at for t in (keep, other) if t.end_at]
+        # Days too quiet to be a group of their own lie between the two: the
+        # user says it is one stretch, so their photos belong to it too.
+        between = self._loose_photos(min(starts), max(ends), exclude={keep.id, other.id}) if starts and ends else []
+        other_ids = list(other.asset_ids_json or []) + list(other.pending_asset_ids_json or []) + between
         if keep.immich_album_id:
             in_album = set(keep.asset_ids_json or [])
             keep.pending_asset_ids_json = _merge_ids(
@@ -404,6 +407,30 @@ class TripService:
         self.db.delete(other)
         self.db.commit()
         return keep
+
+    def _loose_photos(self, start: datetime, end: datetime, exclude: set) -> List[str]:
+        """The user's own photos taken from *start* to *end* that no other group has."""
+        claimed: set = set()
+        for t in self.db.query(Trip).filter(Trip.user_id == self.user_id, Trip.id.notin_(list(exclude))):
+            claimed.update(t.asset_ids_json or [])
+            claimed.update(t.pending_asset_ids_json or [])
+            claimed.update(t.shared_asset_ids_json or [])
+        rows = self.db.query(Asset).filter(
+            Asset.user_id == self.user_id,
+            Asset.is_trashed == False,  # noqa: E712
+            or_(
+                Asset.local_date_time.between(start, end),
+                (Asset.local_date_time.is_(None) & Asset.file_created_at.between(start, end)),
+            ),
+        )
+        out = []
+        for a in rows:
+            d = to_detect_asset(a)
+            if d is None or a.id in claimed or d.is_screenshot or d.is_shared:
+                continue
+            if start <= d.taken_at <= end:
+                out.append(a.id)
+        return out
 
     def _rebuild(
         self,

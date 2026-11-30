@@ -837,3 +837,19 @@ def test_merge_is_refused_for_two_albums_and_for_rejected_groups(client, db):
     assert r.status_code == 400
     assert "Both groups" in r.json()["detail"]
     assert client.post(f"/api/trips/{e2['id']}/merge", json={"into_id": e2["id"]}).status_code == 400
+
+
+def test_merge_takes_in_quiet_photos_between_the_two_groups(client, db):
+    _seed_library(db)
+    day1, day2 = _two_day_events(db)
+    quiet = [_asset(db, datetime(2025, 4, 20, 20) + timedelta(minutes=10 * i)) for i in range(5)]
+    chat = _asset(db, datetime(2025, 4, 20, 21), filename="IMG-20250420-WA0001.jpg")
+    db.commit()
+    _detect(client)
+    [e1] = _by_start(client, "2025-04-20")
+    [e2] = _by_start(client, "2025-04-21")
+    with patch("app.routers.trips._get_user_immich_client", return_value=_no_immich()):
+        out = client.post(f"/api/trips/{e2['id']}/merge", json={"into_id": e1["id"]}).json()
+    ids = set(client.get(f"/api/trips/{out['id']}").json()["asset_ids"])
+    assert {a.id for a in day1 + day2 + quiet} <= ids
+    assert chat.id not in ids
