@@ -728,3 +728,112 @@ def test_settings_accept_place_types_and_dates(client):
     assert again["home_locations"][0]["valid_to"] == "2022-06-30"
     assert again["home_locations"][1]["kind"] == "cabin"
     assert again["detect_routine_places"] is True
+
+
+# ---------------------------------------------------------------------------
+# Merging groups by hand
+# ---------------------------------------------------------------------------
+
+def _two_day_events(db):
+    """Two days of photos without GPS (a trip the detector cannot see)."""
+    day1 = [_asset(db, datetime(2025, 4, 20, 11) + timedelta(minutes=5 * i)) for i in range(30)]
+    day2 = [_asset(db, datetime(2025, 4, 21, 11) + timedelta(minutes=5 * i)) for i in range(30)]
+    db.commit()
+    return day1, day2
+
+
+def _by_start(client, prefix):
+    return [t for t in client.get("/api/trips").json() if (t["start_at"] or "").startswith(prefix)]
+
+
+def test_list_says_which_group_comes_before(client, db):
+    _seed_library(db)
+    _two_day_events(db)
+    _detect(client)
+    [day2] = _by_start(client, "2025-04-21")
+    [day1] = _by_start(client, "2025-04-20")
+    assert day2["merge_into"]["id"] == day1["id"]
+    assert day2["merge_into"]["has_album"] is False
+
+
+def test_merge_two_events_into_one_trip_that_survives_redetection(client, db):
+    _seed_library(db)
+    day1, day2 = _two_day_events(db)
+    _detect(client)
+    [e1] = _by_start(client, "2025-04-20")
+    [e2] = _by_start(client, "2025-04-21")
+    client.patch(f"/api/trips/{e2['id']}", json={"name": "Lisboa"})
+
+    with patch("app.routers.trips._get_user_immich_client", return_value=_no_immich()):
+        r = client.post(f"/api/trips/{e2['id']}/merge", json={"into_id": e1["id"]})
+    assert r.status_code == 200, r.text
+    out = r.json()
+    assert out["id"] == e1["id"]
+    assert out["kind"] == "trip"
+    assert out["asset_count"] == 60
+    assert out["merged"] is True
+    assert out["name"] == "Lisboa"
+    assert client.get(f"/api/trips/{e2['id']}").status_code == 404
+
+    # Detection would split them again; the merged group stays whole.
+    _detect(client)
+    april = _by_start(client, "2025-04-2")
+    assert len(april) == 1
+    detail = client.get(f"/api/trips/{april[0]['id']}").json()
+    assert set(detail["asset_ids"]) == {a.id for a in day1 + day2}
+
+    # Photos synced later, within its dates, join it instead of a new group.
+    late = [_asset(db, datetime(2025, 4, 20, 18) + timedelta(minutes=5 * i)) for i in range(30)]
+    db.commit()
+    _detect(client)
+    april = _by_start(client, "2025-04-2")
+    assert len(april) == 1
+    assert april[0]["asset_count"] == 90
+    assert {a.id for a in late} <= set(client.get(f"/api/trips/{april[0]['id']}").json()["asset_ids"])
+
+
+def test_merge_into_an_album_offers_the_photos_and_keeps_offering_them(client, db):
+    _seed_library(db)
+    _two_day_events(db)
+    _detect(client)
+    [e1] = _by_start(client, "2025-04-20")
+    [e2] = _by_start(client, "2025-04-21")
+    immich = MagicMock()
+    immich.create_album.return_value = {"id": "album-1"}
+    with patch("app.routers.trips._get_user_immich_client", return_value=immich):
+        client.post(f"/api/trips/{e1['id']}/apply")
+
+    with patch("app.routers.trips._get_user_immich_client", return_value=_no_immich()):
+        r = client.post(f"/api/trips/{e1['id']}/merge", json={"into_id": e2["id"]})
+    assert r.status_code == 200, r.text
+    out = r.json()
+    assert out["id"] == e1["id"]          # the album is kept, whichever way round
+    assert out["pending_asset_count"] == 30
+    assert out["end_at"].startswith("2025-04-21")
+
+    _detect(client)
+    t = client.get(f"/api/trips/{e1['id']}").json()
+    assert t["pending_asset_count"] == 30
+    assert _by_start(client, "2025-04-21") == []
+
+
+def test_merge_is_refused_for_two_albums_and_for_rejected_groups(client, db):
+    _seed_library(db)
+    _two_day_events(db)
+    _detect(client)
+    [e1] = _by_start(client, "2025-04-20")
+    [e2] = _by_start(client, "2025-04-21")
+    client.patch(f"/api/trips/{e1['id']}", json={"status": "rejected"})
+    r = client.post(f"/api/trips/{e2['id']}/merge", json={"into_id": e1["id"]})
+    assert r.status_code == 400
+
+    client.patch(f"/api/trips/{e1['id']}", json={"status": "suggested"})
+    immich = MagicMock()
+    immich.create_album.side_effect = [{"id": "a1"}, {"id": "a2"}]
+    with patch("app.routers.trips._get_user_immich_client", return_value=immich):
+        client.post(f"/api/trips/{e1['id']}/apply")
+        client.post(f"/api/trips/{e2['id']}/apply")
+    r = client.post(f"/api/trips/{e2['id']}/merge", json={"into_id": e1["id"]})
+    assert r.status_code == 400
+    assert "Both groups" in r.json()["detail"]
+    assert client.post(f"/api/trips/{e2['id']}/merge", json={"into_id": e2["id"]}).status_code == 400

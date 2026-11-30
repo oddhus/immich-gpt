@@ -26,7 +26,9 @@ from .trip_detection import (
     DetectAsset,
     DetectionInfo,
     TripCandidate,
+    _build_candidate,
     detect_trips,
+    find_legs,
     device_key,
     is_norwegian,
     looks_shared,
@@ -165,9 +167,14 @@ class TripService:
         candidates = detect_trips(assets, settings, info=info)
 
         existing = self.db.query(Trip).filter(Trip.user_id == self.user_id).all()
-        existing_sets = {t.id: set(t.asset_ids_json or []) for t in existing}
+        # A merged album also owns the photos merged into it but not added yet.
+        existing_sets = {
+            t.id: set(t.asset_ids_json or []) | (set(t.pending_asset_ids_json or []) if t.merged else set())
+            for t in existing
+        }
         matched: set = set()
         pending_for: Dict[str, List[str]] = {}
+        absorb: Dict[str, List[str]] = {}   # merged suggestions: photos found for them
 
         created = kept = skipped = albums_with_new = new_photos = ai_cleared = 0
         for cand in candidates:
@@ -179,8 +186,18 @@ class TripService:
                     # split): offer its new photos there instead of a duplicate.
                     pending_for.setdefault(inside.id, []).extend(cand.asset_ids)
                     skipped += 1
+                elif inside is not None and inside.merged and inside.status != "rejected":
+                    absorb.setdefault(inside.id, []).extend(cand.asset_ids)
+                    skipped += 1
                 elif inside is not None:
                     skipped += 1   # inside a rejected group: stays rejected
+                elif (span := self._merged_span(cand, existing)) is not None:
+                    # Found later, within the dates of a group the user merged.
+                    if span.immich_album_id:
+                        pending_for.setdefault(span.id, []).extend(cand.asset_ids)
+                    else:
+                        absorb.setdefault(span.id, []).extend(cand.asset_ids)
+                    skipped += 1
                 else:
                     self.db.add(self._to_row(cand))
                     created += 1
@@ -194,6 +211,10 @@ class TripService:
                 pending_for.setdefault(trip.id, []).extend(offered)
             elif trip.status == "applying":
                 skipped += 1
+            elif trip.merged:
+                # Merged by the user: never split again, only grows.
+                absorb.setdefault(trip.id, []).extend(cand.asset_ids)
+                kept += 1
             else:
                 # suggested / approved / failed without an album: refresh the
                 # grouping but keep the user's name. The AI name is kept
@@ -210,7 +231,10 @@ class TripService:
             if not t.immich_album_id or t.status == "rejected":
                 continue
             if t.id in pending_for:
-                extra = [aid for aid in dict.fromkeys(pending_for[t.id]) if aid not in existing_sets[t.id]]
+                in_album = set(t.asset_ids_json or [])
+                # Photos the user merged in stay offered until they are added.
+                kept_pending = list(t.pending_asset_ids_json or []) if t.merged else []
+                extra = [aid for aid in dict.fromkeys(kept_pending + pending_for[t.id]) if aid not in in_album]
                 t.pending_asset_ids_json = extra or None
                 if extra:
                     albums_with_new += 1
@@ -218,9 +242,23 @@ class TripService:
                 elif t.id in matched:
                     skipped += 1
 
-        # Suggestions that no longer match any group are dropped.
+        # Merged suggestions take in any new photos found for them.
+        if absorb:
+            by_id = {a.id: a for a in assets}
+            for t in existing:
+                if t.id not in absorb:
+                    continue
+                new = [aid for aid in dict.fromkeys(absorb[t.id]) if aid not in existing_sets[t.id]]
+                if new:
+                    self._rebuild(
+                        t, list(t.asset_ids_json or []) + new, away=t.kind != "event",
+                        max_distance_km=t.max_distance_km, assets_by_id=by_id,
+                    )
+
+        # Suggestions that no longer match any group are dropped (never a
+        # group the user merged by hand).
         for t in existing:
-            if t.status == "suggested" and t.id not in matched:
+            if t.status == "suggested" and t.id not in matched and not t.merged:
                 self.db.delete(t)
         self.db.commit()
         return {
@@ -272,7 +310,7 @@ class TripService:
             if not s:
                 continue
             overlap = len(ids & s)
-            decided = t.status == "rejected" or bool(t.immich_album_id)
+            decided = t.status == "rejected" or bool(t.immich_album_id) or bool(t.merged)
             need = 0.5 * (max(len(ids), len(s)) if decided else min(len(ids), len(s)))
             if overlap >= need and overlap > best_overlap:
                 best, best_overlap = t, overlap
@@ -282,12 +320,23 @@ class TripService:
     def _decided_container(
         cand: TripCandidate, existing: List[Trip], existing_sets: Dict[str, set],
     ) -> Optional[Trip]:
-        """A rejected group or album that already holds most of *cand*'s photos."""
+        """A rejected, merged or album group that already holds most of *cand*'s photos."""
         ids = set(cand.asset_ids)
         for t in existing:
-            if t.status != "rejected" and not t.immich_album_id:
+            if t.status != "rejected" and not t.immich_album_id and not t.merged:
                 continue
             if ids and len(ids & existing_sets[t.id]) >= 0.7 * len(ids):
+                return t
+        return None
+
+    @staticmethod
+    def _merged_span(cand: TripCandidate, existing: List[Trip]) -> Optional[Trip]:
+        """A group the user merged whose dates cover all of *cand*."""
+        for t in existing:
+            if (
+                t.merged and t.status != "rejected" and t.start_at and t.end_at
+                and t.start_at <= cand.start_at and cand.end_at <= t.end_at
+            ):
                 return t
         return None
 
@@ -307,6 +356,95 @@ class TripService:
         trip.shared_asset_ids_json = cand.shared_asset_ids or None
         trip.face_matched_asset_ids_json = cand.face_matched_asset_ids or None
         trip.legs_json = cand.legs or None
+
+    # -- merging -----------------------------------------------------------
+
+    def merge(self, source: Trip, target: Trip) -> Trip:
+        """Join two groups into one, e.g. trip days the detector could not link.
+
+        The group that already has an album is kept and the other's photos
+        are offered to it (``Add new photos``); otherwise *target* is kept
+        and rebuilt from both. The result is marked ``merged`` so detection
+        never splits it again.
+        """
+        if source.id == target.id:
+            raise ValueError("Pick another group to merge with")
+        for t in (source, target):
+            if t.status == "rejected":
+                raise ValueError("Undo the rejection before merging")
+            if t.status == "applying":
+                raise ValueError("An album is being created for one of the groups; try again shortly")
+        if source.immich_album_id and target.immich_album_id:
+            raise ValueError("Both groups are already albums in Immich; delete one there first")
+
+        keep, other = (source, target) if source.immich_album_id else (target, source)
+        other_ids = list(other.asset_ids_json or []) + list(other.pending_asset_ids_json or [])
+        starts = [t.start_at for t in (keep, other) if t.start_at]
+        ends = [t.end_at for t in (keep, other) if t.end_at]
+        if keep.immich_album_id:
+            in_album = set(keep.asset_ids_json or [])
+            keep.pending_asset_ids_json = _merge_ids(
+                keep.pending_asset_ids_json, [i for i in other_ids if i not in in_album],
+            )
+            keep.shared_asset_ids_json = _merge_ids(keep.shared_asset_ids_json, other.shared_asset_ids_json or [])
+            keep.start_at = min(starts) if starts else None
+            keep.end_at = max(ends) if ends else None
+        else:
+            distances = [d for d in (keep.max_distance_km, other.max_distance_km) if d is not None]
+            keep.shared_asset_ids_json = _merge_ids(keep.shared_asset_ids_json, other.shared_asset_ids_json or [])
+            self._rebuild(
+                keep, list(keep.asset_ids_json or []) + other_ids,
+                away=keep.kind != "event" or other.kind != "event",
+                max_distance_km=max(distances) if distances else None,
+            )
+            # The group changed: the AI name no longer fits.
+            keep.ai_name = keep.ai_description = keep.ai_is_trip = None
+        keep.name = keep.name or other.name
+        keep.merged = True
+        self.db.delete(other)
+        self.db.commit()
+        return keep
+
+    def _rebuild(
+        self,
+        trip: Trip,
+        ids: Sequence[str],
+        away: bool,
+        max_distance_km: Optional[float],
+        assets_by_id: Optional[Dict[str, DetectAsset]] = None,
+    ) -> None:
+        """Recompute a group's dates, kind, places and people from its photos."""
+        settings = get_trip_settings(self.db, self.user_id)
+        ids = list(dict.fromkeys(ids))
+        shared_ids = list(trip.shared_asset_ids_json or [])
+        if assets_by_id is None:
+            birthdays = self._live_birthdays()
+            rows = self.db.query(Asset).filter(
+                Asset.user_id == self.user_id,
+                Asset.id.in_(ids + shared_ids),
+                Asset.is_trashed == False,  # noqa: E712
+            )
+            assets_by_id = {d.id: d for d in (to_detect_asset(a, birthdays) for a in rows) if d}
+        members = sorted(
+            (assets_by_id[i] for i in ids if i in assets_by_id), key=lambda a: (a.taken_at, a.id),
+        )
+        if not members:
+            return
+        shared = [assets_by_id[i] for i in shared_ids if i in assets_by_id]
+        nights = (members[-1].taken_at.date() - members[0].taken_at.date()).days
+        if nights >= int(settings["min_nights"]):
+            kind = "trip"
+        else:
+            kind = "day_trip" if away else "event"
+        known = next((p.get("city") for p in (trip.places_json or []) if p.get("known")), None)
+        cand = _build_candidate(
+            kind, members, settings,
+            max_distance_km=max_distance_km,
+            shared=shared,
+            known_place=known,
+            legs=find_legs([m for m in members if m.has_gps]) if kind == "trip" else [],
+        )
+        self._refresh(trip, cand)
 
     def _to_row(self, cand: TripCandidate) -> Trip:
         return Trip(

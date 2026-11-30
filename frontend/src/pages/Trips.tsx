@@ -2,13 +2,14 @@ import React, { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   Cake, CalendarDays, Check, ChevronDown, ChevronRight, FolderPlus, Home, Images,
-  MapPin, MessageCircle, Plus, Search, Sparkles, Trash2, Users, X,
+  MapPin, Merge, MessageCircle, Plus, Search, Sparkles, Trash2, Users, X,
 } from "lucide-react";
 import {
   applyTrip,
   detectTrips,
   getTripSettings,
   listTrips,
+  mergeTrip,
   saveTripSettings,
   suggestTripName,
   updateTrip,
@@ -210,6 +211,32 @@ function TripCard({
   });
   const aiMut = useMutation({ mutationFn: wrap(() => suggestTripName(trip.id), "AI naming failed") });
   const applyMut = useMutation({ mutationFn: wrap(() => applyTrip(trip.id), "Could not create the album") });
+  const mergeMut = useMutation({
+    mutationFn: (intoId: string) => wrap(() => mergeTrip(trip.id, intoId), "Could not merge")(),
+  });
+
+  const prev = trip.merge_into;
+  const canMerge = !!prev && trip.status !== "rejected" && !(trip.immich_album_id && prev.has_album);
+  const askMerge = () => {
+    if (!prev) return;
+    const when = prev.start_at ? ` (${formatRange(prev.start_at, prev.start_at)})` : "";
+    const how = trip.immich_album_id || prev.has_album
+      ? "The photos are offered to the existing album, to add with one click."
+      : "They become one group, and detection keeps them together from now on.";
+    if (window.confirm(`Merge with the group before it: "${prev.name}"${when}?
+
+${how}`)) mergeMut.mutate(prev.id);
+  };
+  const mergeButton = canMerge ? (
+    <button
+      onClick={askMerge}
+      disabled={mergeMut.isPending}
+      title={prev ? `Join with "${prev.name}"` : undefined}
+      style={btn("transparent", "#e2e8f0", "1px solid #334155")}
+    >
+      <Merge size={12} /> {mergeMut.isPending ? "Merging…" : "Merge with previous"}
+    </button>
+  ) : null;
 
   const nights = nightsBetween(trip.start_at, trip.end_at);
   const applied = trip.status === "applied";
@@ -236,6 +263,7 @@ function TripCard({
               </span>
             )}
             {trip.status !== "suggested" && <span style={{ ...chip }}>{trip.status}</span>}
+            {trip.merged && <span style={{ ...chip }} title="Merged by you; detection keeps it together">merged</span>}
           </div>
           <input
             aria-label="Album name"
@@ -294,6 +322,7 @@ function TripCard({
                   <Plus size={12} /> {applyMut.isPending ? "Adding…" : `Add ${trip.pending_asset_count} new photo${trip.pending_asset_count === 1 ? "" : "s"}`}
                 </button>
               )}
+              {mergeButton}
             </>
           ) : trip.status === "applying" ? (
             <>
@@ -315,6 +344,7 @@ function TripCard({
               <button onClick={() => aiMut.mutate()} disabled={aiMut.isPending} style={btn("transparent", "#e2e8f0", "1px solid #334155")}>
                 <Sparkles size={12} /> {aiMut.isPending ? "Thinking…" : trip.ai_name ? "New AI name" : "AI name"}
               </button>
+              {mergeButton}
               {trip.status === "rejected" ? (
                 <button onClick={() => statusMut.mutate("suggested")} style={btn("transparent", "#94a3b8", "1px solid #334155")}>
                   Undo reject

@@ -265,6 +265,17 @@ export interface Trip {
   display_name: string;
   immich_album_id: string | null;
   error_message: string | null;
+  /** The user merged other groups into this one; detection keeps it whole. */
+  merged?: boolean;
+  /** The group just before this one in time (what "Merge with previous" joins). */
+  merge_into?: TripMergeTarget | null;
+}
+
+export interface TripMergeTarget {
+  id: string;
+  name: string;
+  start_at: string | null;
+  has_album: boolean;
 }
 
 export interface HomeLocation {

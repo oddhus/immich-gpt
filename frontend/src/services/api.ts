@@ -320,6 +320,9 @@ export const suggestTripName = (id: string): Promise<Trip> =>
 export const applyTrip = (id: string): Promise<Trip> =>
   api.post(`/trips/${id}/apply`).then((r) => r.data);
 
+export const mergeTrip = (id: string, intoId: string): Promise<Trip> =>
+  api.post(`/trips/${id}/merge`, { into_id: intoId }).then((r) => r.data);
+
 // --- People ---
 export const listPeople = (): Promise<Person[]> =>
   api.get("/people").then((r) => r.data);

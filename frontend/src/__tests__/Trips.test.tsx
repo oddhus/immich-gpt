@@ -13,6 +13,7 @@ const mocks = vi.hoisted(() => ({
   updateTrip: vi.fn(),
   suggestTripName: vi.fn(),
   applyTrip: vi.fn(),
+  mergeTrip: vi.fn(),
 }));
 
 vi.mock("../services/api", () => ({
@@ -99,6 +100,26 @@ describe("Trips page", () => {
     expect(await screen.findByText(/Album created/)).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: /Add 12 new photos/ }));
     await waitFor(() => expect(mocks.applyTrip).toHaveBeenCalledWith("t1"));
+  });
+
+  it("merges a group with the one before it after asking", async () => {
+    const prev = { id: "t0", name: "Rome, day 1", start_at: "2025-06-09T10:00:00", has_album: false };
+    mocks.listTrips.mockResolvedValue([{ ...trip, merge_into: prev }]);
+    mocks.mergeTrip.mockResolvedValue({ ...trip, id: "t0", merged: true });
+    const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
+    renderPage();
+    fireEvent.click(await screen.findByRole("button", { name: /Merge with previous/ }));
+    expect(confirm.mock.calls[0][0]).toMatch(/Rome, day 1/);
+    await waitFor(() => expect(mocks.mergeTrip).toHaveBeenCalledWith("t1", "t0"));
+    confirm.mockRestore();
+  });
+
+  it("does not offer merging two albums", async () => {
+    const prev = { id: "t0", name: "Rome, day 1", start_at: "2025-06-09T10:00:00", has_album: true };
+    mocks.listTrips.mockResolvedValue([{ ...trip, status: "applied", immich_album_id: "al1", merge_into: prev }]);
+    renderPage();
+    expect(await screen.findByText(/Album created/)).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Merge with previous/ })).toBeNull();
   });
 
   it("creates an album for a trip", async () => {

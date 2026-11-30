@@ -46,6 +46,10 @@ class Trip(Base):
     ai_is_trip = Column(String, nullable=True)       # "yes" / "no" / null
     name = Column(String, nullable=True)             # user's final name
 
+    # The user merged other groups into this one: re-detection keeps all of
+    # its photos together (and adds any new ones it finds), never splits it.
+    merged = Column(Boolean, nullable=False, default=False, server_default="0")
+
     immich_album_id = Column(String, nullable=True)
     error_message = Column(Text, nullable=True)
 

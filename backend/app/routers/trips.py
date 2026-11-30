@@ -103,6 +103,14 @@ class TripOut(BaseModel):
     display_name: str
     immich_album_id: Optional[str]
     error_message: Optional[str]
+    merged: bool = False
+    # The group just before this one in time (lists only): what "Merge with
+    # previous" joins it with. {"id", "name", "start_at", "has_album"}
+    merge_into: Optional[dict] = None
+
+
+class TripMerge(BaseModel):
+    into_id: str
 
 
 class TripDetailOut(TripOut):
@@ -144,6 +152,7 @@ def _out(t: Trip, detail: bool = False):
         display_name=display_name(t),
         immich_album_id=t.immich_album_id,
         error_message=t.error_message,
+        merged=bool(t.merged),
     )
     if detail:
         return TripDetailOut(
@@ -203,7 +212,33 @@ def list_trips(
         q = q.filter(Trip.status == status)
     if kind:
         q = q.filter(Trip.kind == kind)
-    return [_out(t) for t in q.order_by(Trip.start_at.desc()).all()]
+    rows = q.order_by(Trip.start_at.desc()).all()
+
+    # "Previous" is across all groups the user can still merge, whatever the
+    # filter shows.
+    timeline = (
+        db.query(Trip)
+        .filter(Trip.user_id == current_user.id, Trip.status != "rejected", Trip.start_at.isnot(None))
+        .order_by(Trip.start_at, Trip.id)
+        .all()
+    )
+    previous: dict = {}
+    for before, t in zip(timeline, timeline[1:]):
+        previous[t.id] = before
+
+    out = []
+    for t in rows:
+        o = _out(t)
+        p = previous.get(t.id)
+        if p is not None and t.status != "rejected":
+            o.merge_into = {
+                "id": p.id,
+                "name": display_name(p),
+                "start_at": p.start_at.isoformat() if p.start_at else None,
+                "has_album": bool(p.immich_album_id),
+            }
+        out.append(o)
+    return out
 
 
 @router.get("/{trip_id}", response_model=TripDetailOut)
@@ -246,6 +281,27 @@ def suggest_name(trip_id: str, db: Session = Depends(get_db), current_user=Depen
     except Exception as e:
         raise HTTPException(status_code=502, detail=f"AI naming failed: {e}")
     return _out(t)
+
+
+@router.post("/{trip_id}/merge", response_model=TripOut)
+def merge_trip(
+    trip_id: str,
+    body: TripMerge,
+    db: Session = Depends(get_db),
+    current_user=Depends(require_active_user),
+):
+    """Join this group with another (e.g. the one before it). Returns the group kept."""
+    source = _get_trip(db, current_user.id, trip_id)
+    target = _get_trip(db, current_user.id, body.into_id)
+    try:
+        immich = _get_user_immich_client(db, current_user.id)
+    except Exception:
+        immich = None  # Birth dates then come from the last sync only.
+    try:
+        kept = TripService(db, current_user.id, immich).merge(source, target)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    return _out(kept)
 
 
 @router.post("/{trip_id}/apply", response_model=TripOut)
